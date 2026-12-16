@@ -1,0 +1,526 @@
+---
+title: "Incremental predictive value of prior healthcare use"
+subtitle: "MEPS panels 26 to 28 | RQ2 | Analysis plan v1.0"
+output: html_document
+---
+
+```{r inherit-06, include=FALSE}
+.meps_chunks <- knitr::knit_code$get()
+knitr::knit_code$restore()
+tryCatch(
+  knitr::knit_child("00_setup.Rmd", quiet = TRUE, envir = environment()),
+  finally = knitr::knit_code$restore(.meps_chunks)
+)
+rm(.meps_chunks)
+knitr::opts_chunk$set(echo = FALSE, error = FALSE, message = FALSE)
+```
+
+```{r development-06, include=FALSE}
+stopifnot(requireNamespace("ranger", quietly = TRUE), packageVersion("xgboost") >= "3.0.0")
+lock <- readRDS(file.path(paths$derived, "analysis_lock_v1.rds"))
+d <- as.data.frame(readRDS(file.path(paths$derived, "meps_clean.rds")))
+cfg <- lock$params
+tune <- lock$tuning
+K <- seq_len(cfg$cv_folds)
+p <- lock$participants
+stopifnot(lock$version == "1.0", seed == lock$seed,
+          identical(d$DUPERSID, p$DUPERSID), identical(d$DUID, p$DUID),
+          all(d$PANEL == p$panel), all(d$split == p$split),
+          !anyDuplicated(d$DUPERSID), !anyDuplicated(lock$folds$DUID))
+dev <- subset(d, split == "development")
+dev$fold <- lock$folds$fold[match(dev$DUID, lock$folds$DUID)]
+stopifnot(all(dev$fold %in% K), all(dev$PANEL %in% cfg$development_panels),
+          all(dev$wt_dev == dev$LONGWT / 2), all(dev$wt_dev > 0), !any(dev$DUID %in% d$DUID[d$split == "validation"]))
+dev$y <- dev$ED_any
+dev$w <- dev$wt_dev
+
+# Independent, reproducible Latin hypercubes for the two tree algorithms.
+set.seed(seed)
+n_grid <- cfg$tuning_grid_size
+lhs <- function(k) replicate(k, (sample.int(n_grid) - runif(n_grid)) / n_grid)
+pick <- function(x, u) x[1L + floor(u * length(x))]
+scale_to <- function(x, u) x[1] + diff(x) * u
+u <- lhs(2)
+v <- lhs(4)
+grids <- list(
+  random_forest = data.frame(mtry = pick(tune$mtry, u[, 1]),
+                             node = pick(tune$node_size, u[, 2])),
+  xgboost = data.frame(eta = exp(scale_to(log(tune$eta), v[, 1])),
+                       max_depth = pick(tune$depth, v[, 2]),
+                       subsample = scale_to(tune$subsample, v[, 3]),
+                       colsample_bytree = scale_to(tune$colsample, v[, 4])),
+  elastic_net = list(alpha = tune$alpha, lambda = 10^seq(0, -4, length.out = 100))
+)
+
+# Keep both members of a fold pair out of fitting. Each serves once as the inner assessment.
+holdouts <- c(as.list(K), combn(K, 2, simplify = FALSE))
+features <- function(sets, set, alg) {
+  key <- if (set == "B" && alg %in% c("logistic", "elastic_net")) "B_reg" else set
+  sets[[key]]
+}
+
+learn <- function(z, vars) {
+  center <- lapply(z[vars], function(x) {
+    x <- x[!is.na(x)]
+    if (!is.factor(x) && !all(x %in% 0:1)) return(median(x))
+    values <- sort(unique(x))
+    values[which.max(tabulate(match(x, values)))]
+  })
+  list(fill = center, levels = lapply(z[vars], levels))
+}
+encode <- function(z, prep) {
+  x <- z[names(prep$fill)]
+  for (nm in names(x)) {
+    lev <- prep$levels[[nm]]
+    if (length(lev)) {
+      stopifnot(all(na.omit(x[[nm]]) %in% lev))
+      x[[nm]] <- factor(x[[nm]], levels = lev)
+    }
+    x[[nm]][is.na(x[[nm]])] <- prep$fill[[nm]]
+  }
+  fac <- names(Filter(is.factor, x))
+  contrasts <- setNames(rep(list("contr.treatment"), length(fac)), fac)
+  X <- model.matrix(~ ., x, contrasts.arg = contrasts)[, -1, drop = FALSE]
+  stopifnot(nrow(X) == nrow(z), all(is.finite(X)))
+  X
+}
+split_data <- function(z, vars, held) {
+  train <- !z$fold %in% held
+  prep <- learn(z[train, ], vars)
+  X <- encode(z, prep)
+  w <- z$w[train]
+  list(x = X[train, , drop = FALSE], y = z$y[train], w = w / mean(w),
+       test = X[!train, , drop = FALSE], truth = z$y[!train], wt = z$w[!train],
+       fold = z$fold[!train], prep = prep)
+}
+forest <- function(s, par, rng) {
+  ranger::ranger(x = s$x, y = factor(s$y, levels = 0:1), probability = TRUE,
+    num.trees = tune$trees, mtry = par$mtry, min.node.size = par$node,
+    case.weights = s$w, num.threads = 1, seed = rng, oob.error = FALSE)
+}
+rf_score <- function(model, X) predict(model, data = X, num.threads = 1)$predictions[, "1"]
+rng_id <- function(h, j) as.integer(seed + 10000L * h + j)
+```
+
+```{r learners-06, include=FALSE}
+rf_job <- function(s, h, j) {
+  par <- grids$random_forest[j, ]
+  prob <- rf_score(forest(s, par, rng_id(h, j)), s$test)
+  stopifnot(all(is.finite(prob)), all(prob >= 0 & prob <= 1))
+  vapply(holdouts[[h]], function(k) {
+    i <- s$fold == k
+    sum(s$wt[i] * (s$truth[i] - prob[i])^2)
+  }, numeric(1))
+}
+
+enet <- function(s, alpha) {
+  fit <- glmnet::glmnet(s$x, s$y, family = "binomial", weights = s$w,
+    alpha = alpha, lambda = grids$elastic_net$lambda, standardize = TRUE)
+  stopifnot(fit$jerr == 0L, length(fit$lambda) == length(grids$elastic_net$lambda))
+  fit
+}
+en_job <- function(s, h, j) {
+  prob <- predict(enet(s, grids$elastic_net$alpha[j]), s$test, type = "response")
+  stopifnot(all(is.finite(prob)))
+  vapply(holdouts[[h]], function(k) {
+    i <- s$fold == k
+    colSums(s$wt[i] * (s$truth[i] - prob[i, , drop = FALSE])^2)
+  }, numeric(ncol(prob)))
+}
+
+dmatrix <- function(x, y, w) {
+  xgboost::xgb.DMatrix(unname(x), label = y, weight = w, nthread = 1L)
+}
+boost <- function(train, j, rng, rounds, valid = NULL) {
+  par <- c(as.list(grids$xgboost[j, ]), list(objective = "binary:logistic",
+    tree_method = "hist", nthread = 1L, seed = rng, eval_metric = "rmse"))
+  xgboost::xgb.train(params = par, data = train, nrounds = rounds, verbose = 0,
+    evals = if (is.null(valid)) list() else list(inner = valid),
+    early_stopping_rounds = if (!is.null(valid)) tune$patience, maximize = FALSE)
+}
+xgb_data <- function(s, h) {
+  list(train = dmatrix(s$x, s$y, s$w), valid = lapply(holdouts[[h]], function(k) {
+    i <- s$fold == k
+    dmatrix(s$test[i, , drop = FALSE], s$truth[i], s$wt[i])
+  }))
+}
+xg_job <- function(s, h, j) {
+  # Weighted RMSE is the square root of weighted Brier loss.
+  vapply(s$valid, function(v) {
+    fit <- boost(s$train, j, rng_id(h, j), tune$max_rounds, v)
+    loss <- attr(fit, "evaluation_log")[["inner_rmse"]]
+    r <- which.min(loss)
+    stopifnot(length(r) == 1L, is.finite(loss[r]))
+    c(brier = loss[r]^2, rounds = r)
+  }, numeric(2))
+}
+```
+
+```{r nested-cv-06, include=FALSE}
+workers <- as.integer(getOption("meps.workers", 1L))
+
+grid_log <- function(z, vars, alg) {
+  job <- switch(alg, elastic_net = en_job, random_forest = rf_job, xgboost = xg_job)
+  one_split <- function(h) {
+    held <- holdouts[[h]]
+    s <- split_data(z, vars, held)
+    total <- vapply(held, function(k) sum(s$wt[s$fold == k]), numeric(1))
+    if (alg == "xgboost") s <- xgb_data(s, h)
+    res <- lapply(seq_len(n_grid), function(j) {
+      tryCatch(job(s, h, j), error = function(e) conditionMessage(e))
+    })
+    bad <- vapply(res, is.character, logical(1))
+    failures <- setNames(res[bad], which(bad))
+    rows <- switch(alg, elastic_net = length(grids$elastic_net$lambda),
+                   xgboost = 2L, random_forest = 1L)
+    res[bad] <- list(rep(NA_real_, rows * length(held)))
+    a <- array(unlist(res), c(rows, length(held), n_grid))
+    if (alg == "xgboost") {
+      loss <- matrix(a[1, , ], nrow = n_grid, byrow = TRUE) * rep(total, each = n_grid)
+      rounds <- matrix(a[2, , ], nrow = n_grid, byrow = TRUE)
+    } else {
+      loss <- matrix(aperm(a, c(1, 3, 2)), ncol = length(held))
+      rounds <- NULL
+    }
+    list(held = held, total = total, loss = loss, rounds = rounds, failures = failures)
+  }
+  if (.Platform$OS.type == "windows" || alg == "xgboost") {
+    lapply(seq_along(holdouts), one_split)
+  } else {
+    parallel::mclapply(seq_along(holdouts), one_split, mc.cores = workers,
+                       mc.set.seed = FALSE)
+  }
+}
+
+select_par <- function(logs, alg, outer) {
+  if (alg == "logistic") return(list())
+  use <- Filter(function(a) {
+    if (outer == 0L) length(a$held) == 1L else length(a$held) == 2L && outer %in% a$held
+  }, logs)
+  inner <- lapply(use, function(a) {
+    j <- which(a$held != outer)
+    list(fold = a$held[j], total = a$total[j], loss = a$loss[, j],
+         rounds = if (!is.null(a$rounds)) a$rounds[, j])
+  })
+  stopifnot(setequal(sapply(inner, "[[", "fold"), setdiff(K, outer)))
+  brier <- Reduce("+", lapply(inner, "[[", "loss")) / sum(sapply(inner, "[[", "total"))
+  brier[!is.finite(brier)] <- Inf
+  id <- which.min(brier)
+  stopifnot(is.finite(brier[id]))
+  par <- list(id = id, loss = brier[id])
+  if (alg == "elastic_net") {
+    n <- length(grids$elastic_net$lambda)
+    par$alpha <- grids$elastic_net$alpha[(id - 1L) %/% n + 1L]
+    par$index <- (id - 1L) %% n + 1L
+    par$lambda <- grids$elastic_net$lambda[par$index]
+  } else {
+    par <- c(par, as.list(grids[[alg]][id, ]))
+    if (alg == "xgboost") {
+      best <- vapply(inner, function(a) a$rounds[id], numeric(1))
+      par$rounds <- as.integer(round(median(best)))
+    }
+  }
+  par
+}
+
+refit <- function(s, alg, par, outer) {
+  rng <- if (length(par)) rng_id(20L + outer, par$id)
+  model <- switch(alg,
+    logistic = {
+      fit <- glm.fit(cbind(1, s$x), s$y, weights = s$w, family = quasibinomial())
+      stopifnot(fit$converged, all(is.finite(fit$coefficients)))
+      fit$coefficients
+    },
+    elastic_net = as.numeric(coef(enet(s, par$alpha))[, par$index]),
+    random_forest = forest(s, par, rng),
+    xgboost = xgboost::xgb.save.raw(
+      boost(dmatrix(s$x, s$y, s$w), par$id, rng, par$rounds))
+  )
+  list(algorithm = alg, prep = s$prep, columns = colnames(s$x), model = model)
+}
+score <- function(fit, X) {
+  stopifnot(identical(colnames(X), fit$columns))
+  prob <- switch(fit$algorithm,
+    random_forest = rf_score(fit$model, X),
+    xgboost = {
+      booster <- xgboost::xgb.load.raw(fit$model)
+      xgboost::xgb.model.parameters(booster) <- list(nthread = 1L)
+      predict(booster, unname(X))
+    },
+    drop(plogis(cbind(1, X) %*% fit$model))
+  )
+  stopifnot(length(prob) == nrow(X), all(is.finite(prob)), all(prob >= 0 & prob <= 1))
+  as.numeric(prob)
+}
+rates <- sort(c(cfg$screening_rate, cfg$screening_sens))
+thresholds <- function(prob, w) {
+  i <- order(prob)
+  cdf <- cumsum(w[i]) / sum(w)
+  vapply(rates, function(r) prob[i[which(cdf >= 1 - r)[1]]], numeric(1))
+}
+develop <- function(z, sets, set, alg) {
+  vars <- features(sets, set, alg)
+  logs <- if (alg != "logistic") grid_log(z, vars, alg)
+  chosen <- lapply(c(0L, K), function(k) select_par(logs, alg, k))
+  names(chosen) <- c("final", paste0("fold", K))
+  oof <- rep(NA_real_, nrow(z))
+  for (k in K) {
+    s <- split_data(z, vars, k)
+    oof[z$fold == k] <- score(refit(s, alg, chosen[[k + 1L]], k), s$test)
+  }
+  stopifnot(!anyNA(oof))
+  final <- refit(split_data(z, vars, 0L), alg, chosen$final, 0L)
+  list(fit = final, chosen = chosen, tuning = logs, oof = oof,
+       brier = weighted.mean((oof - z$y)^2, z$wt_dev),
+       cut = thresholds(oof, z$wt_dev))
+}
+```
+
+```{r checkpoint-06, include=FALSE}
+keys <- c("A", "B")
+scenarios <- c("repeat_ed", "unweighted", "no_income", "panel26", "timing")
+train_pair <- function(alg, variant = "main") {
+  z <- dev
+  sets <- lock$features
+  if (variant == "repeat_ed") z$y <- z$ED_multiple
+  if (variant == "unweighted") z$w <- 1
+  if (variant == "no_income") sets <- lapply(sets, setdiff, y = "income")
+  if (variant == "panel26") {
+    z <- subset(z, PANEL == 26L)
+    z$w <- z$wt_dev <- z$LONGWT
+  }
+  if (variant == "timing") sets <- lock$timing_sets
+  stopifnot(all(z$y %in% 0:1), all(z$w > 0), setequal(z$fold, K))
+  pair <- lapply(keys, function(key) develop(z, sets, key, alg))
+  list(algorithm = alg, variant = variant, ids = z$DUPERSID, fold = z$fold,
+       outcome = if (variant == "repeat_ed") "ED_multiple" else "ED_any",
+       models = setNames(pair, keys))
+}
+checkpoint <- file.path(paths$derived, "model_lock_v1.rds")
+inputs <- unname(tools::md5sum(file.path(paths$derived,
+  c("analysis_lock_v1.rds", "meps_clean.rds"))))
+if (!file.exists(checkpoint)) {
+  main <- setNames(lapply(lock$algorithms, train_pair), lock$algorithms)
+  brier <- vapply(main, function(a) a$models$B$brier, numeric(1))
+  selected <- names(which.min(brier))
+  extra <- setNames(lapply(scenarios, function(v) train_pair(selected, v)), scenarios)
+  pkg <- c("glmnet", "ranger", "xgboost")
+  frozen <- list(version = "1.0", inputs = inputs, seed = seed, grids = grids,
+    holdouts = holdouts, rates = rates, selected = selected, pairs = c(main, extra),
+    R = R.version.string, packages = sapply(pkg, function(p) as.character(packageVersion(p))))
+  tmp <- tempfile(tmpdir = paths$derived)
+  saveRDS(frozen, tmp)
+  stopifnot(!file.exists(checkpoint), file.rename(tmp, checkpoint))
+}
+frozen <- readRDS(checkpoint)
+pairs <- frozen$pairs
+stopifnot(identical(frozen$inputs, inputs), identical(frozen$seed, seed),
+          identical(frozen$rates, rates), identical(names(pairs), c(lock$algorithms, scenarios)),
+          identical(frozen$selected, names(which.min(vapply(pairs[lock$algorithms],
+            function(a) a$models$B$brier, numeric(1))))))
+```
+
+```{r validation-06, include=FALSE}
+b <- subset(d, split == "validation")
+M <- lock$multipliers$primary
+psu <- match(paste(b$VARSTR, b$VARPSU, sep = "_"), rownames(M))
+stopifnot(all(b$PANEL == cfg$validation_panel), all(b$wt_val == b$LONGWT),
+          !anyNA(psu), ncol(M) == cfg$bootstrap_final, all(b$wt_val > 0),
+          all(b$ED_any %in% 0:1), all(b$ED_multiple %in% 0:1))
+weights_val <- unname(cbind(1, M[psu, , drop = FALSE]) * b$wt_val)
+ci_probs <- c(1, -1) * (1 - cfg$conf_level) / 2 + c(0, 1)
+
+performance <- function(y, prob, W) {
+  i <- order(prob, decreasing = TRUE)
+  last <- which(!duplicated(prob[i], fromLast = TRUE))
+  y <- y[i]
+  prob <- prob[i]
+  logit <- qlogis(pmin(1 - 1e-6, pmax(1e-6, prob)))
+  X <- cbind(1, logit)
+  calibration <- function(w, slope) {
+    w <- w / mean(w)
+    fit <- tryCatch(
+      if (slope) glm.fit(X, y, start = c(0, 1), weights = w, family = quasibinomial())
+      else glm.fit(X[, 1, drop = FALSE], y, weights = w,
+                   offset = logit, start = 0, family = quasibinomial()),
+      error = function(e) NULL)
+    if (!isTRUE(fit$converged) || any(!is.finite(fit$coefficients))) return(NA_real_)
+    unname(tail(fit$coefficients, 1L))
+  }
+  evaluate <- function(w) {
+    w <- w[i]
+    tp <- cumsum(w * y)[last]
+    fp <- cumsum(w * (1 - y))[last]
+    P <- tail(tp, 1L)
+    N <- tail(fp, 1L)
+    pos <- diff(c(0, tp))
+    neg <- diff(c(0, fp))
+    risk <- tp + fp
+    ok <- risk > 0
+    c(Brier = weighted.mean((prob - y)^2, w),
+      AUROC = sum(neg * (tp - pos / 2)) / (P * N),
+      AP = sum(pos[ok] * tp[ok] / risk[ok]) / P,
+      CITL = calibration(w, FALSE), Slope = calibration(w, TRUE))
+  }
+  vapply(seq_len(ncol(W)), function(j) evaluate(W[, j]), numeric(5))
+}
+interval <- function(x) {
+  draws <- x[-1L]
+  valid <- is.finite(draws)
+  ci <- if (sum(valid) >= 475L) quantile(draws[valid], ci_probs, names = FALSE)
+        else c(NA_real_, NA_real_)
+  c(estimate = x[1], lower = ci[1], upper = ci[2], invalid = sum(!valid))
+}
+validate <- function(pair) {
+  y <- b[[pair$outcome]]
+  pred <- vapply(pair$models, function(a) score(a$fit, encode(b, a$fit$prep)), numeric(nrow(b)))
+  perf <- lapply(keys, function(key) performance(y, pred[, key], weights_val))
+  names(perf) <- keys
+  perf$change <- perf$B - perf$A
+  stats <- lapply(perf, function(x) t(apply(x, 1L, interval)))
+  flag <- vapply(keys, function(key) vapply(pair$models[[key]]$cut,
+    function(t) weighted.mean(pred[, key] >= t, b$wt_val), numeric(1)), numeric(length(rates)))
+  list(scores = pred, estimates = stats, draws = perf, flag_rates = flag)
+}
+
+evaluation <- lapply(pairs, validate)
+stopifnot(all(vapply(evaluation, function(a) {
+  all(is.finite(a$estimates$change[, "estimate"]))
+}, logical(1))))
+rq2 <- list(version = frozen$version, checkpoint = unname(tools::md5sum(checkpoint)),
+  selected = frozen$selected, rates = rates, validation = b[c("DUPERSID", "DUID",
+  "PANEL", "VARSTR", "VARPSU", "wt_val", "ED_any", "ED_multiple", "income",
+  "income5", "insurance", "race_ethnicity", "high_need")],
+  early_need = p$early_need[d$split == "validation"], results = evaluation,
+  cutoffs = lapply(pairs, function(a) lapply(a$models, "[[", "cut")))
+saveRDS(rq2, file.path(paths$derived, "rq2_results.rds"))
+```
+
+```{r report-06, include=FALSE}
+labels <- c(logistic = "Logistic", elastic_net = "Elastic net",
+            random_forest = "Random forest", xgboost = "XGBoost",
+            timing = "No annual diagnoses", repeat_ed = "S1. Repeated ED use",
+            unweighted = "S2. Unweighted fit", no_income = "S4. Income omitted",
+            panel26 = "S6. Panel 26 training")
+main_ids <- lock$algorithms
+display <- c(main_ids, "timing", setdiff(scenarios, "timing"))
+show_table <- function(ids, fun) {
+  rows <- do.call(rbind, lapply(ids, fun))
+  knitr::kable(rows, row.names = FALSE, align = c("l", rep("r", ncol(rows) - 1)))
+}
+fmt <- function(x, digits = 4) sprintf("%.*f", digits, x)
+contrast <- function(id) {
+  tab <- evaluation[[id]]$estimates$change
+  ci <- function(m, k) {
+    r <- tab[m, ]
+    sprintf("%s [%s, %s]", fmt(r[1], k), fmt(r[2], k), fmt(r[3], k))
+  }
+  data.frame(Comparison = labels[[id]], Brier = ci("Brier", 5),
+             AUROC = ci("AUROC", 4), AP = ci("AP", 4))
+}
+performance_rows <- function(id) {
+  stat <- evaluation[[id]]$estimates
+  x <- sapply(stat[keys], function(a) a[, "estimate"])
+  data.frame(Model = labels[[id]], Set = keys, Brier = fmt(x["Brier", ], 5),
+             AUROC = fmt(x["AUROC", ]), AP = fmt(x["AP", ]),
+             CITL = fmt(x["CITL", ]), Slope = fmt(x["Slope", ]))
+}
+training_rows <- function(id) {
+  m <- pairs[[id]]$models
+  setting <- function(x) {
+    a <- x$chosen$final
+    switch(id, logistic = "Main effects",
+      elastic_net = sprintf("alpha %.4f, lambda %.6f", a$alpha, a$lambda),
+      random_forest = sprintf("mtry %d, node %d", a$mtry, a$node),
+      xgboost = sprintf("eta %.4f, depth %d, row %.3f, col %.3f, %d rounds",
+                         a$eta, a$max_depth, a$subsample, a$colsample_bytree, a$rounds))
+  }
+  data.frame(Algorithm = labels[[id]], Set = keys,
+             Brier = fmt(sapply(m, "[[", "brier"), 6),
+             Settings = sapply(m, setting))
+}
+screen_rows <- function(id) {
+  m <- pairs[[id]]$models
+  j <- match(cfg$screening_rate, rates)
+  data.frame(Model = labels[[id]], Set = keys,
+    Threshold = fmt(sapply(m, function(a) a$cut[j]), 6),
+    Development = sprintf("%.2f%%", 100 * sapply(m, function(a)
+      weighted.mean(a$oof >= a$cut[j], dev$wt_dev))),
+    Validation = sprintf("%.2f%%", 100 * evaluation[[id]]$flag_rates[j, ]))
+}
+invalid <- sum(vapply(evaluation, function(a)
+  sum(vapply(a$estimates, function(t) sum(t[, "invalid"]), numeric(1))), numeric(1)))
+failures <- sum(vapply(pairs, function(a) sum(vapply(a$models, function(m)
+  sum(vapply(m$tuning, function(x) length(x$failures), integer(1))), numeric(1))), numeric(1)))
+```
+
+## Panel 28 | Change after adding prior use
+
+Year 2 ED use in `r nrow(b)` adults, including `r sum(b$ED_any)` with at least one visit.
+Set A includes 21 first-year predictors. Set B adds counts of ED visits,
+office visits, hospital outpatient visits, inpatient discharges and prescription fills.
+
+All differences are B minus A. Brackets give paired 95% percentile intervals
+from `r ncol(M)` stratified PSU replicates with fixed models. The sole PSU in
+stratum 2053 is held fixed. Lower Brier scores and higher AUROC and average
+precision (AP) indicate better performance.
+
+```{r changes-06}
+show_table(main_ids, contrast)
+```
+
+## Validation performance
+
+All estimates use longitudinal weights. AUROC gives half credit for ties.
+AP groups equal scores. Calibration in the large (CITL) uses an offset.
+The calibration slope uses a fitted intercept.
+
+```{r measures-06}
+show_table(main_ids, performance_rows)
+```
+
+## Development and model selection
+
+Five household folds cover `r nrow(dev)` adults in `r length(unique(dev$DUID))`
+households in Panels 26 and 27. Each outer fit uses the other four folds for
+inner tuning. The settings below come from five-fold tuning on the full
+development sample. Brier scores use outer out-of-fold predictions.
+
+The minimum Set B out-of-fold Brier score selects **`r labels[[frozen$selected]]`**
+for both feature sets and all refits.
+
+```{r fits-06}
+show_table(main_ids, training_rows)
+```
+
+## Timing and other prespecified refits
+
+The timing comparison removes all eight annual diagnosis indicators from
+both sets, leaving 13 and 18 predictors. S1 uses two or more visits
+(`r sum(b$ED_multiple)` cases). S2 omits training and tuning weights.
+S4 omits income. S6 uses Panel 26 for development. Evaluation uses Panel 28 weights throughout.
+
+```{r refits-06}
+show_table(display[-seq_along(main_ids)], contrast)
+show_table(display[-seq_along(main_ids)], performance_rows)
+```
+
+## Fixed screening thresholds
+
+Each cutoff is the weighted 80th percentile of the corresponding development
+out-of-fold probabilities. Rates include everyone at or above the cutoff.
+
+```{r cutoffs-06}
+show_table(c(main_ids, "timing"), screen_rows)
+```
+
+## Verification
+
+Failed tuning fits recorded in the model lock: `r failures`.
+Invalid metric or contrast replicates: `r invalid`.
+Intervals require at least 475 valid replicates.
+The results file contains individual probabilities, fixed cutoffs for the
+10%, 20% and 30% targets, and paired replicates.
+
+`r frozen$R`. `r paste(names(frozen$packages), frozen$packages, collapse = ", ")`.
+

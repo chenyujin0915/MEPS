@@ -1,0 +1,236 @@
+---
+title: "MEPS-ED | 01 Data cleaning and variable construction"
+output: html_document
+---
+
+```{r inherit-01, include=FALSE}
+# Isolate setup chunk labels when several steps run in one R session.
+.meps_chunks <- knitr::knit_code$get()
+knitr::knit_code$restore()
+tryCatch(
+  knitr::knit_child("00_setup.Rmd", quiet = TRUE, envir = environment()),
+  finally = knitr::knit_code$restore(.meps_chunks)
+)
+rm(.meps_chunks)
+```
+
+## 1. Source files and variable mapping
+
+```{r import-01, message=FALSE}
+library(dplyr)
+
+files <- c("26" = "h244.dta", "27" = "h252.dta", "28" = "h257.dta")
+years <- c("26" = 2021L, "27" = 2022L, "28" = 2023L)
+# Use the study protocol defaults for any missing global settings.
+cfg <- utils::modifyList(list(development_panels = c(26L, 27L), validation_panel = 28L,
+                              min_age = 18L, income_cutoffs = c(200, 400)),
+                         get0("params", ifnotfound = list()))
+dev <- cfg$development_panels
+val <- cfg$validation_panel
+min_age <- cfg$min_age
+cuts <- as.numeric(cfg$income_cutoffs)
+stopifnot(length(val) == 1, !val %in% dev, !anyDuplicated(dev),
+          setequal(c(dev, val), as.integer(names(files))),
+          identical(cuts, c(200, 400)))  # POVCATY1 groups: 1 to 3, 4, and 5.
+dir.create(paths$derived, recursive = TRUE, showWarnings = FALSE)
+
+chronic <- c(
+  hypertension = "HIBPDXY1", diabetes = "DIABDXY1_M18", chd = "CHDDXY1",
+  stroke = "STRKDXY1", asthma = "ASTHDXY1", cancer = "CANCERY1",
+  arthritis = "ARTHDXY1", high_cholesterol = "CHOLDXY1"
+)
+use_y1 <- c(ed_y1 = "ERTOTY1", office_y1 = "OBTOTVY1", outpatient_y1 = "OPTOTVY1",
+            inpatient_y1 = "IPDISY1", rx_y1 = "RXTOTY1")
+base_y1 <- c(
+  age = "AGEY1X", sex = "SEX", race_ethnicity = "RACETHX", marital = "MARRYY1X",
+  region = "REGIONY1", income = "POVCATY1", education = "HIDEG",
+  employment = "EMPST1", physical_health = "RTHLTH1", mental_health = "MNHLTH1",
+  activity_limitation = "ACTLIM1", chronic, insurance = "INSCOVY1", usual_care = "HAVEUS2"
+)
+src <- c(base_y1, use_y1, fpl_pct = "POVLEVY1", ED_count_observed = "ERTOTY2")
+design <- c("PANEL", "DUID", "DUPERSID", "LONGWT", "VARSTR", "VARPSU")
+status <- c("YEARIND", "ALL5RDS", "DIED", "INST", "MILITARY", "ENTRSRVY",
+            "LEFTUS", "OTHER", "INSCOPY1", "INSCOPY2", "ENDRFY1", "ENDRFY2",
+            "ENDRFMY1", "ENDRFMY2", paste0("PSTATS", 1:5))
+fields <- c(design, status, unname(src))
+
+read_panel <- function(p) {
+  f <- file.path(paths$raw, files[[p]])
+  x <- haven::read_dta(f, col_select = all_of(fields))
+  stopifnot(nrow(x) > 0, all(x$PANEL == as.integer(p)))
+  map <- tibble(PANEL = as.integer(p), file = files[[p]], source = fields,
+                variable = names(src)[match(fields, src)],
+                label = vapply(x[fields], function(z) as.character(attr(z, "label"))[1],
+                               character(1), USE.NAMES = FALSE)) |>
+    mutate(variable = coalesce(variable, source))
+  # Strip panel-specific labels before pooling. Keep identifiers as strings.
+  x <- x |> mutate(across(c(DUID, DUPERSID), as.character),
+                   across(-c(DUID, DUPERSID), as.numeric), year1 = years[[p]])
+  list(data = x, map = map)
+}
+panels <- lapply(names(files), read_panel)
+raw <- bind_rows(lapply(panels, "[[", "data"))
+variable_map <- bind_rows(lapply(panels, "[[", "map"))
+stopifnot(!anyNA(raw[design]), !anyDuplicated(raw$DUPERSID),
+          all(raw$ENDRFY1 < 0 | raw$ENDRFY1 == raw$year1),
+          all(raw$ENDRFY2 < 0 | raw$ENDRFY2 == raw$year1))
+```
+
+## 2. Baseline variables and outcomes
+
+Use Round 1 for physical health, mental health, employment, and activity limitations. Use Round 2 for usual source of care and Year 1 for annual predictors.
+Count inpatient stays by hospital discharges and include refills in prescription counts. Retain both raw counts and fixed transformations for regression.
+
+```{r recode-01}
+# Recode negative values for categorical variables, age, and counts. Preserve valid negative income ratios.
+clean_code <- function(x) replace(x, x < 0, NA_real_)
+category <- function(x, labels) {
+  stopifnot(all(is.na(x) | x %in% seq_along(labels)))
+  factor(x, levels = seq_along(labels), labels = labels)
+}
+binary01 <- function(x) {
+  stopifnot(all(is.na(x) | x %in% 1:2))
+  as.integer(x == 1)
+}
+visits <- function(x) factor(pmin(x, 2), levels = 0:2, labels = c("0", "1", "2+"))
+health <- c("Excellent", "Very good", "Good", "Fair", "Poor")
+binary_vars <- c("activity_limitation", names(chronic), "usual_care")
+
+cohort <- raw |>
+  rename(all_of(src)) |>
+  mutate(
+    across(all_of(setdiff(names(src), "fpl_pct")), clean_code),
+    fpl_pct = na_if(fpl_pct, -1),
+    sex = category(sex, c("Male", "Female")),
+    race_ethnicity = category(race_ethnicity, c("Hispanic", "NH White", "NH Black",
+                                              "NH Asian", "NH other or multiple")),
+    marital = category(na_if(marital, 6), c("Married", "Widowed", "Divorced",
+                                           "Separated", "Never married")),
+    region = category(region, c("Northeast", "Midwest", "South", "West")),
+    income5 = category(income, c("Poor or negative", "Near poor", "Low", "Middle", "High")),
+    income = factor(case_when(income %in% 1:3 ~ "Low", income == 4 ~ "Middle",
+                              income == 5 ~ "High"), levels = c("High", "Middle", "Low")),
+    education = category(na_if(education, 8), c("No degree", "GED", "High school",
+                                               "Bachelor", "Master", "Doctorate", "Other degree")),
+    employment = category(employment, c("Employed", "Job to return to",
+                                        "Job earlier in round", "Not employed")),
+    physical_health = category(physical_health, health),
+    mental_health = category(mental_health, health),
+    insurance = category(insurance, c("Any private", "Public only", "Uninsured")),
+    across(all_of(binary_vars), binary01),
+    ed_cat = visits(ed_y1), inpatient_cat = visits(inpatient_y1),
+    across(c(office_y1, outpatient_y1, rx_y1), log1p, .names = "log_{.col}")
+  )
+
+# Keep unknown diagnoses missing. Classify the three-condition threshold whenever the observed responses suffice.
+dx <- as.matrix(cohort[names(chronic)])
+n_yes <- rowSums(dx, na.rm = TRUE)
+n_unknown <- rowSums(is.na(dx))
+cohort <- cohort |>
+  mutate(
+    chronic_count = as.integer(rowSums(dx)),
+    chronic_missing = n_unknown,
+    chronic_3plus = case_when(n_yes >= 3 ~ TRUE, n_yes + n_unknown < 3 ~ FALSE),
+    high_need = as.integer(physical_health == "Fair" | physical_health == "Poor" |
+                           activity_limitation == 1 | chronic_3plus),
+    year2 = year1 + 1L,
+    split = if_else(PANEL %in% dev, "development", "validation"),
+    panel_factor = factor(PANEL),
+    wt_rq1 = LONGWT / length(files),
+    wt_dev = if_else(PANEL %in% dev, LONGWT / length(dev), NA_real_),
+    wt_val = if_else(PANEL == val, LONGWT, NA_real_)
+  )
+```
+
+## 3. Eligibility and follow-up
+
+Record the first applicable selection outcome for each person. When follow-up reasons overlap, give priority to death, then institutionalization.
+Retain all original reason flags. Identify deaths in Year 2 using `DIED = 1` and `YEARIND = 1`.
+Use `DUID` for household grouping because the identifier already includes the panel number. Keep the original `VARSTR` and `VARPSU` codes.
+
+```{r eligibility-01}
+cohort <- cohort |>
+  mutate(
+    adult = !is.na(age) & age >= min_age,
+    death_y2 = DIED == 1 & YEARIND == 1,
+    valid_weight = is.finite(LONGWT) & LONGWT > 0,
+    valid_ed = is.finite(ED_count_observed) & ED_count_observed >= 0 &
+               ED_count_observed == floor(ED_count_observed),
+    followup = case_when(
+      ALL5RDS == 1 ~ "All five rounds",
+      death_y2 ~ "Died in year 2",
+      DIED == 1 & YEARIND == 2 ~ "Died in year 1",
+      DIED == 1 ~ "Death, year 2 only record",
+      INST == 1 ~ "Institutionalized",
+      MILITARY == 1 ~ "Military",
+      LEFTUS == 1 ~ "Left US",
+      ENTRSRVY == 1 ~ "Late entry",
+      TRUE ~ "Other"
+    ),
+    selection = case_when(
+      is.na(age) ~ "Age unavailable",
+      !adult ~ "Below age cutoff",
+      ALL5RDS != 1 ~ followup,
+      !valid_weight ~ "Invalid weight",
+      !valid_ed ~ "Invalid year 2 ED count",
+      TRUE ~ "Included"
+    ),
+    included = selection == "Included",
+    # Identify candidates for the S5 baseline comparison. Retain late-entry and other flags.
+    s5_baseline = adult & valid_weight & INSCOPY1 %in% c(1, 3) & ENDRFMY1 == 12,
+    ED_count = if_else(included, as.integer(ED_count_observed), NA_integer_),
+    ED_any = as.integer(ED_count >= 1),
+    ED_multiple = as.integer(ED_count >= 2)
+  )
+
+features <- list(
+  A = names(base_y1),
+  B = c(names(base_y1), names(use_y1)),
+  B_reg = c(names(base_y1), "ed_cat", "log_office_y1", "log_outpatient_y1",
+            "inpatient_cat", "log_rx_y1")
+)
+meps_clean <- cohort |>
+  filter(included) |>
+  select(all_of(design), year1, year2, split, panel_factor, wt_rq1, wt_dev, wt_val,
+         ED_any, ED_multiple, ED_count, all_of(union(features$B, features$B_reg)),
+         income5, fpl_pct, chronic_count, chronic_missing, chronic_3plus, high_need)
+```
+
+## 4. Validation and data export
+
+Use only the predictors listed in `features`. Use `A` for all algorithms, `B` for tree models, and `B_reg` for both regression models.
+Use `income` for the three-group analysis and substitute `income5` for the five-group analysis. Preserve missing values and estimate imputation parameters within each training fold.
+
+```{r verify-01}
+fpl_check <- cut(meps_clean$fpl_pct, c(-Inf, cuts, Inf), right = FALSE,
+                 labels = c("Low", "Middle", "High"))
+stopifnot(
+  all(cohort$included == (cohort$adult & cohort$ALL5RDS == 1 &
+                          cohort$valid_weight & cohort$valid_ed)),
+  all(cohort$YEARIND[cohort$included] == 1),
+  all(cohort$INSCOPY2[cohort$included] == 1),
+  all(cohort$ENDRFMY2[cohort$included] == 12),
+  !anyNA(meps_clean[c("ED_count", "ED_any", "ED_multiple", "income", "income5")]),
+  all(as.character(meps_clean$income) == as.character(fpl_check)),
+  all(meps_clean$ED_multiple <= meps_clean$ED_any),
+  all(meps_clean$VARSTR > 0 & meps_clean$VARPSU > 0),
+  all(lengths(features) == c(21, 26, 26)),
+  !any(grepl("Y2", src[features$B])),
+  all(is.na(cohort$ED_count[!cohort$included]))
+)
+panel_summary <- meps_clean |>
+  group_by(PANEL, split) |>
+  summarise(n = n(), ED_any_n = sum(ED_any), ED_multiple_n = sum(ED_multiple),
+            .groups = "drop")
+print(panel_summary)
+
+# Use DUPERSID to trace special codes. Retain the full sample for cohort flow, survey design, and S5.
+support <- list(
+  cohort = cohort, features = features, variable_map = variable_map,
+  raw_codes = select(raw, DUPERSID, all_of(unname(src))),
+  flow = count(cohort, PANEL, selection, name = "n"),
+  panel_summary = panel_summary
+)
+saveRDS(meps_clean, file.path(paths$derived, "meps_clean.rds"))
+saveRDS(support, file.path(paths$derived, "meps_support.rds"))
+```

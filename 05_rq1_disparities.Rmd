@@ -1,0 +1,199 @@
+---
+title: "Income and emergency department use in year 2"
+subtitle: "MEPS panels 26 to 28 | RQ1 | Analysis plan v1.0"
+output: html_document
+---
+
+```{r inherit-05, include=FALSE}
+.meps_chunks <- knitr::knit_code$get()
+knitr::knit_code$restore()
+tryCatch(
+  knitr::knit_child("00_setup.Rmd", quiet = TRUE, envir = environment()),
+  finally = knitr::knit_code$restore(.meps_chunks)
+)
+rm(.meps_chunks)
+knitr::opts_chunk$set(echo = FALSE, error = FALSE, message = FALSE)
+```
+
+```{r design-05}
+library(survey)
+
+read_step <- function(file) readRDS(file.path(paths$derived, file))
+lock <- read_step("analysis_lock_v1.rds")
+x <- read_step("meps_support.rds")$cohort
+models <- lock$rq1_models
+ids <- lock$participants
+i <- match(ids$DUPERSID, x$DUPERSID)
+stopifnot(
+  lock$version == "1.0", params$conf_level == lock$params$conf_level,
+  !anyDuplicated(x$DUPERSID), !anyDuplicated(ids$DUPERSID),
+  setequal(x$DUPERSID[x$included], ids$DUPERSID),
+  all(x$PANEL[i] == ids$panel), all(x$wt_rq1 == x$LONGWT / 3),
+  all(complete.cases(x[i, models$M2]) == ids$rq1_complete),
+  !anyNA(x$ED_any[i]), all(x$ED_any[i] == (x$ED_count_observed[i] >= 1))
+)
+
+# Construct the survey design before selecting either analysis domain.
+x$main <- x$DUPERSID %in% ids$DUPERSID[ids$rq1_complete]
+design <- svydesign(ids = ~VARPSU, strata = ~VARSTR, weights = ~wt_rq1,
+                    data = x, nest = TRUE)
+full <- subset(design, included)
+main <- subset(design, main)
+```
+
+```{r margins-05}
+fit_model <- function(vars, des) {
+  fit <- svyglm(reformulate(vars, "ED_any"), design = des,
+                family = quasibinomial(), influence = TRUE, na.action = na.fail,
+                control = glm.control(epsilon = 1e-11))
+  stopifnot(fit$converged, !fit$boundary, all(is.finite(coef(fit))))
+  fit
+}
+
+# Joint linearization combines fitted coefficients and the covariate distribution.
+margins <- function(fit, exposure = "income", ref = "High") {
+  des <- fit$survey.design
+  z <- model.frame(fit)
+  g <- z[[exposure]]
+  w <- weights(des, "sampling")
+  w <- w / sum(w)
+  lev <- levels(g)
+  j <- match(ref, lev)
+  stopifnot(!is.na(j), all(table(g) > 0), length(w) == nrow(z))
+
+  by_level <- lapply(lev, function(k) {
+    z[[exposure]][] <- k
+    X <- model.matrix(terms(fit), z, contrasts.arg = fit$contrasts)
+    p <- plogis(drop(X %*% coef(fit)))
+    risk <- sum(w * p)
+    gradient <- crossprod(X, w * p * (1 - p))
+    linear <- w * (p - risk) + drop(attr(fit, "influence") %*% gradient)
+    list(risk = risk, linear = linear)
+  })
+  r <- vapply(by_level, function(u) u$risk, numeric(1))
+  U <- do.call(cbind, lapply(by_level, function(u) u$linear))
+  V <- svyrecvar(U, des$cluster, des$strata, des$fpc)
+  dimnames(V) <- list(lev, lev)
+
+  # Take differences on the risk scale and ratios on the log scale.
+  K <- diag(length(r))
+  K[, j] <- K[, j] - 1
+  se <- function(A) sqrt(rowSums((A %*% V) * A))
+  df <- degf(des)
+  tcrit <- qt((1 + lock$params$conf_level) / 2, df)
+  rd <- r - r[j]
+  log_rr <- log(r / r[j])
+  e <- tcrit * sqrt(diag(V))
+  e_rd <- tcrit * se(K)
+  e_rr <- tcrit * se(sweep(K, 2, r, "/"))
+  stopifnot(all(r > 0 & r < 1), all(is.finite(c(e, e_rd, e_rr))))
+
+  out <- data.frame(
+    exposure, group = lev, reference = ref, n = as.integer(table(g)),
+    cases = as.integer(tapply(z$ED_any, g, sum)), df,
+    risk = r, risk_lo = r - e, risk_hi = r + e,
+    rd, rd_lo = rd - e_rd, rd_hi = rd + e_rd,
+    rr = exp(log_rr), rr_lo = exp(log_rr - e_rr), rr_hi = exp(log_rr + e_rr),
+    row.names = NULL
+  )
+  out[j, grepl("^(rd|rr)", names(out))] <- NA_real_
+  if (exposure == "income") out <- out[match(c("Low", "Middle", "High"), lev), ]
+  list(estimates = out, covariance = V)
+}
+```
+
+```{r comparisons-05}
+fits <- lapply(models, fit_model, des = main)
+primary <- lapply(fits, margins)
+
+# Fill missing predictors in the full cohort without using the outcome.
+fill_missing <- function(y) {
+  if (!anyNA(y)) return(y)
+  observed <- y[!is.na(y)]
+  replacement <- if (is.factor(y) || all(observed %in% 0:1)) {
+    values <- sort(unique(observed))
+    values[which.max(tabulate(match(observed, values)))]
+  } else median(observed)
+  y[is.na(y)] <- replacement
+  y
+}
+
+filled <- full
+filled$variables[models$M2] <- lapply(full$variables[models$M2], fill_missing)
+restricted <- intersect(models$M2, c(lock$timing_sets$A, "panel_factor"))
+sensitivity <- list(
+  M0_full = margins(fit_model(models$M0, full)),
+  M2_timing = margins(fit_model(restricted, main)),
+  M2_filled = margins(fit_model(models$M2, filled))
+)
+
+supplement <- list(
+  Education = margins(fit_model(c(models$M2, "education"), subset(main, !is.na(education))),
+                      "education", "High school"),
+  Employment = margins(fit_model(c(models$M2, "employment"), subset(main, !is.na(employment))),
+                       "employment", "Employed"),
+  Insurance = margins(fits$M2, "insurance", "Any private")
+)
+
+# Check both unadjusted models against direct survey estimates.
+check_m0 <- function(des, result) {
+  tab <- result$estimates
+  for (k in tab$group) {
+    p <- svymean(~ED_any, subset(des, income == k))
+    stopifnot(abs(coef(p) - tab$risk[tab$group == k]) < 1e-7,
+              abs(SE(p) - sqrt(result$covariance[k, k])) < 1e-6)
+  }
+}
+check_m0(main, primary$M0)
+check_m0(full, sensitivity$M0_full)
+
+rq1 <- list(primary = primary, sensitivity = sensitivity, supplement = supplement,
+            models = models, conf_level = lock$params$conf_level, version = lock$version)
+saveRDS(rq1, file.path(paths$derived, "rq1_disparities.rds"))
+```
+
+```{r tables-05}
+interval <- function(v, lo, hi) {
+  ifelse(is.na(v), "Ref.", sprintf("%.2f (%.2f, %.2f)", v, lo, hi))
+}
+
+show_results <- function(results) {
+  tab <- do.call(rbind, lapply(names(results), function(key) {
+    y <- results[[key]]$estimates
+    with(y, data.frame(Model = key, Group = group, N = n, Cases = cases,
+      Risk = interval(100 * risk, 100 * risk_lo, 100 * risk_hi),
+      RD = interval(100 * rd, 100 * rd_lo, 100 * rd_hi),
+      RR = interval(rr, rr_lo, rr_hi)))
+  }))
+  names(tab)[5:6] <- c("Risk (%)", "RD (pp)")
+  knitr::kable(tab, format = "html", row.names = FALSE, align = "llrrrrr",
+               format.args = list(big.mark = ","))
+}
+```
+
+## Income comparisons
+
+N and cases are unweighted counts. Cases had at least one emergency department visit in year 2.
+Estimates use pooled longitudinal weights and 95% confidence intervals. RD denotes risk difference in percentage points. RR denotes risk ratio. High income is the reference group. The three models use the same `r format(nrow(main), big.mark = ",")` participants, including `r format(sum(main$variables$ED_any), big.mark = ",")` cases.
+
+```{r primary-05}
+show_results(primary)
+```
+
+M0 includes income only. M1 adds age, sex, race and ethnicity, marital status, region and panel. M2 adds physical and mental health, activity limitation, eight diagnoses, insurance and usual source of care.
+
+## Sensitivity analyses
+
+M0_full uses all eligible participants. M2_timing excludes the eight annual diagnoses on the main sample. M2_filled uses pooled predictor imputation in the full cohort.
+
+```{r sensitivity-05}
+show_results(sensitivity)
+```
+
+## Exploratory comparisons
+
+Education and employment enter M2 separately, with complete records for the added variable. Insurance contrasts use the original M2 fit. Reference groups are high school diploma, employed and any private insurance.
+
+```{r supplement-05}
+show_results(supplement)
+```

@@ -1,0 +1,85 @@
+---
+title: "00 - Project Setup"
+output: html_document
+---
+
+## 1. Global Analysis Parameters
+
+```{r global-parameters}
+# Reproducibility
+seed <- 20261215L
+set.seed(seed)
+
+# Analysis settings
+params <- list(
+  development_panels = c(26L, 27L),
+  validation_panel   = 28L,
+  min_age            = 18L,
+  income_cutoffs     = c(200, 400),
+  missing_threshold  = 0.05,
+  min_events         = 100L,
+  cv_folds           = 5L,
+  tuning_grid_size   = 30L,
+  screening_rate     = 0.20,
+  screening_sens     = c(0.10, 0.30),
+  bootstrap_test     = 200L,
+  bootstrap_final    = 500L,
+  conf_level         = 0.95,
+  figure_dpi         = 600L
+)
+```
+
+## 2. Project Paths
+
+```{r project-paths}
+paths <- list(
+  raw     = "data_raw",
+  derived = "data_derived",
+  output  = "output"
+)
+
+for (path in paths) {
+  dir.create(path, recursive = TRUE, showWarnings = FALSE)
+}
+```
+
+## 3. Common Statistical Functions
+
+```{r statistical-functions}
+# Weighted mean or proportion
+w_mean <- function(x, w) {
+  weighted.mean(x, w, na.rm = TRUE)
+}
+
+# Weighted quantile
+w_quantile <- function(x, w, prob) {
+  idx <- which(!is.na(x) & !is.na(w) & w > 0)
+  idx <- idx[order(x[idx])]
+  cum_w <- cumsum(w[idx]) / sum(w[idx])
+
+  x[idx[which(cum_w >= prob)[1]]]
+}
+
+# Weighted Brier score
+w_brier <- function(y, pred, w) {
+  w_mean((y - pred)^2, w)
+}
+
+# Kish effective sample size
+effective_n <- function(w) {
+  w <- w[!is.na(w) & w > 0]
+  sum(w)^2 / sum(w^2)
+}
+
+# Percentile bootstrap confidence interval
+boot_ci <- function(x, level = params$conf_level) {
+  alpha <- (1 - level) / 2
+
+  quantile(
+    x,
+    probs = c(alpha, 1 - alpha),
+    na.rm = TRUE,
+    names = FALSE
+  )
+}
+```

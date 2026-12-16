@@ -1,0 +1,541 @@
+---
+title: "Income, ED risk screening and health needs"
+subtitle: "MEPS panels 26 to 28 | RQ3 | Analysis plan v1.0"
+output: html_document
+---
+
+```{r inherit-07, include=FALSE}
+.meps_chunks <- knitr::knit_code$get()
+knitr::knit_code$restore()
+tryCatch(
+  knitr::knit_child("00_setup.Rmd", quiet = TRUE, envir = environment()),
+  finally = knitr::knit_code$restore(.meps_chunks)
+)
+rm(.meps_chunks)
+knitr::opts_chunk$set(echo = FALSE, error = FALSE, message = FALSE)
+```
+
+```{r input-07, include=FALSE}
+file_for <- function(name) file.path(paths$derived, paste0(name, ".rds"))
+read_data <- function(name) readRDS(file_for(name))
+sap <- read_data("analysis_lock_v1")
+models <- read_data("model_lock_v1")
+rq2 <- read_data("rq2_results")
+dat <- as.data.frame(read_data("meps_clean"))
+cfg <- sap$params
+id <- models$selected
+v <- rq2$validation
+w <- v$wt_val
+val <- dat$split == "validation"
+keys <- c("A", "B")
+income <- c("Low", "Middle", "High")
+stopifnot(id == "xgboost", id == rq2$selected, seed == models$seed, seed == sap$seed,
+  identical(models$inputs, unname(tools::md5sum(file_for(c("analysis_lock_v1", "meps_clean"))))),
+  rq2$checkpoint == unname(tools::md5sum(file_for("model_lock_v1"))),
+  identical(models$rates, rq2$rates), all(v$PANEL == cfg$validation_panel),
+  !anyDuplicated(dat$DUPERSID), !any(dat$DUID[val] %in% dat$DUID[!val]),
+  all(vapply(names(v), function(k) identical(v[[k]], dat[[k]][val]), logical(1))),
+  all(is.finite(w) & w > 0), all(v$ED_any %in% 0:1), all(v$ED_multiple %in% 0:1))
+early <- with(dat[val, ], physical_health == "Fair" | physical_health == "Poor" |
+                activity_limitation == 1)
+stopifnot(identical(as.integer(early), rq2$early_need),
+  identical(as.integer(early | dat$chronic_3plus[val]), v$high_need),
+  sum(is.na(v$high_need)) == 21L,
+  all(table(factor(v$income[v$high_need %in% 1], income)) == c(996, 684, 910)))
+```
+
+```{r screen-07, include=FALSE}
+# Confirm every frozen cutoff against its own out-of-fold population.
+check_pair <- function(name) {
+  pair <- models$pairs[[name]]
+  pos <- match(pair$ids, dat$DUPERSID)
+  weights <- dat$LONGWT[pos]
+  scores <- rq2$results[[name]]$scores
+  stopifnot(!anyNA(pos), !any(val[pos]), identical(colnames(scores), keys),
+    nrow(scores) == nrow(v), all(is.finite(scores) & scores >= 0 & scores <= 1))
+  cuts <- vapply(keys, function(k) {
+    fit <- pair$models[[k]]
+    o <- order(fit$oof)
+    cdf <- cumsum(weights[o]) / sum(weights)
+    j <- vapply(models$rates, function(rate) which(cdf >= 1 - rate)[1], integer(1))
+    stopifnot(identical(fit$cut, rq2$cutoffs[[name]][[k]]),
+              all(fit$oof[o[j]] == fit$cut))
+    fit$cut
+  }, numeric(length(models$rates)))
+  flags <- lapply(seq_along(models$rates), function(j) sweep(scores, 2, cuts[j, ], ">="))
+  achieved <- t(vapply(flags, function(F) colSums(F * w) / sum(w), numeric(2)))
+  stopifnot(max(abs(achieved - rq2$results[[name]]$flag_rates)) < 1e-10)
+  list(flags = flags, cuts = cuts, achieved = achieved)
+}
+screen <- lapply(setNames(names(models$pairs), names(models$pairs)), check_pair)
+target <- cfg$screening_rate
+get_flags <- function(name, rate = target) screen[[name]]$flags[[match(rate, models$rates)]]
+
+# The first column carries the original survey weights.
+weights_for <- function(scheme) {
+  M <- sap$multipliers[[scheme]]
+  key <- paste(v$VARSTR, v$VARPSU, sep = "_")
+  stopifnot(!anyDuplicated(rownames(M)), all(key %in% rownames(M)),
+    ncol(M) == cfg$bootstrap_final, all(is.finite(M) & M >= 0))
+  unname(cbind(1, M[key, , drop = FALSE]) * w)
+}
+W <- weights_for("primary")
+stopifnot(all(W[v$VARSTR == sap$fixed_stratum, ] == w[v$VARSTR == sap$fixed_stratum]))
+
+# Evaluate one group, pooling equal risk scores before integrating ROC and PR curves.
+measure <- function(y, score, flag, u, need_only) {
+  avg <- function(a) drop(crossprod(a, u)) / colSums(u)
+  flagged <- avg(flag)
+  if (need_only) return(rbind(Flag = flagged))
+  event <- avg(y)
+  fnr <- avg(y * !flag) / event
+  fpr <- avg((1 - y) * flag) / (1 - event)
+  o <- order(score, decreasing = TRUE)
+  end <- which(!duplicated(score[o], fromLast = TRUE))
+  curves <- vapply(seq_len(ncol(u)), function(j) {
+    a <- u[o, j]
+    tp <- cumsum(a * y[o])[end]
+    fp <- cumsum(a * (1 - y[o]))[end]
+    dp <- diff(c(0, tp))
+    dn <- diff(c(0, fp))
+    active <- tp + fp > 0
+    c(AUROC = sum(dn * (tp - dp / 2)) / (sum(dp) * sum(dn)),
+      AP = sum(dp[active] * tp[active] / (tp[active] + fp[active])) / sum(dp))
+  }, numeric(2))
+  rbind(FNR = fnr, Sensitivity = 1 - fnr, FPR = fpr, Flag = flagged,
+        curves, Brier = avg((y - score)^2), OE = event / avg(score))
+}
+difference <- function(x, ref) {
+  if (nrow(x) == 1) return(x - ref)
+  gap <- (x - ref)[c("FNR", "FPR", "Flag"), , drop = FALSE]
+  rbind(gap, AbsoluteFNR = abs(gap["FNR", ]), FlagRatio = x["Flag", ] / ref["Flag", ])
+}
+alpha <- (1 - cfg$conf_level) / 2
+summarize_pair <- function(A, B, eligible) {
+  stats <- rbind(A, B, B - A)
+  stopifnot(all(is.finite(stats[, 1])))
+  draws <- stats[, -1, drop = FALSE]
+  valid <- rowSums(is.finite(draws))
+  ci <- t(vapply(seq_len(nrow(stats)), function(i) {
+    if (!eligible || valid[i] < 475L) return(c(NA_real_, NA_real_))
+    quantile(draws[i, is.finite(draws[i, ])], c(alpha, 1 - alpha), names = FALSE)
+  }, numeric(2)))
+  data.frame(metric = rownames(stats), set = rep(c(keys, "Change"), each = nrow(A)),
+    estimate = stats[, 1], lower = ci[, 1], upper = ci[, 2],
+    valid = if (eligible) valid else NA_integer_, row.names = NULL)
+}
+
+audit <- function(name = id, group = v$income, levels_g = income, rate = target,
+                  need = NULL, weights = W) {
+  y <- v[[models$pairs[[name]]$outcome]]
+  p <- rq2$results[[name]]$scores
+  F <- get_flags(name, rate)
+  use <- if (is.null(need)) rep(TRUE, length(y)) else need %in% 1
+  stopifnot(!anyNA(group), setequal(unique(as.character(group)), levels_g))
+  domains <- setNames(lapply(levels_g, function(g) use & group == g), levels_g)
+  if (identical(group, v$income)) domains$Overall <- use
+  calc <- lapply(domains, function(i) {
+    u <- weights[i, , drop = FALSE]
+    lapply(keys, function(k) measure(y[i], p[i, k], F[i, k], u, !is.null(need)))
+  })
+  ref <- tail(levels_g, 1)
+  cases <- vapply(domains, function(i) sum(y[i]), numeric(1))
+  report <- function(g, gap = FALSE) {
+    eligible <- cases[g] >= cfg$min_events && (!gap || cases[ref] >= cfg$min_events) &&
+      !(name == "repeat_ed" && g != "Overall")
+    pair <- calc[[g]]
+    if (gap) pair <- Map(difference, pair, calc[[ref]])
+    data.frame(group = g, reference = if (gap) ref else "", n = sum(domains[[g]]),
+      cases = unname(cases[g]), summarize_pair(pair[[1]], pair[[2]], eligible))
+  }
+  list(rates = do.call(rbind, lapply(names(domains), report)),
+       gaps = do.call(rbind, lapply(head(levels_g, -1), report, gap = TRUE)))
+}
+annual <- audit()
+timing <- audit("timing")
+needs <- list(annual = audit(need = v$high_need), early = audit("timing", need = early))
+secondary <- list(
+  insurance = audit(group = v$insurance, levels_g = rev(levels(v$insurance))),
+  race = audit(group = v$race_ethnicity,
+    levels_g = c(setdiff(levels(v$race_ethnicity), "NH White"), "NH White")),
+  bands = audit(group = v$income5, levels_g = levels(v$income5)),
+  cap10 = audit(rate = cfg$screening_sens[1]), cap30 = audit(rate = cfg$screening_sens[2]),
+  pooled = audit(weights = weights_for("pooled")))
+others <- setdiff(names(screen), c(id, "timing"))
+secondary <- c(secondary, setNames(lapply(others, function(k) audit(k)), others))
+selection <- read_data("diagnostics")$selection
+```
+
+```{r explain-07, include=FALSE}
+# Reconstruct the training-time design without estimating new preprocessing parameters.
+design <- function(fit) {
+  x <- dat[names(fit$prep$fill)]
+  for (k in names(x)) {
+    lev <- fit$prep$levels[[k]]
+    if (length(lev)) x[[k]] <- factor(x[[k]], levels = lev)
+    x[[k]][is.na(x[[k]])] <- fit$prep$fill[[k]]
+  }
+  fac <- names(Filter(is.factor, x))
+  m <- model.matrix(~ ., x, contrasts.arg = setNames(rep(list("contr.treatment"), length(fac)), fac))
+  stopifnot(nrow(m) == nrow(dat), identical(colnames(m)[-1], fit$columns))
+  list(x = unname(m[, -1]), original = attr(m, "assign")[-1], vars = names(x))
+}
+explain <- function(name) {
+  pair <- models$pairs[[name]]
+  fit <- pair$models$B$fit
+  D <- design(fit)
+  stopifnot(identical(pair$ids, dat$DUPERSID[!val]))
+  train <- D$x[!val, ]
+  test <- D$x[val, ]
+  n <- nrow(test)
+  model <- xgboost::xgb.load.raw(fit$model)
+  xgboost::xgb.model.parameters(model) <- list(nthread = 1L)
+  predict_risk <- function(x) predict(model, x)
+  risk <- rq2$results[[name]]$scores[, "B"]
+  stopifnot(max(abs(predict_risk(test) - risk)) < 1e-6)
+  dev_risk <- predict_risk(train)
+
+  # Two independent blocks of 128 person-specific stratified draws from the empirical development distribution.
+  set.seed(seed)
+  B <- 256L
+  q <- (rep(0:127, 2, each = n) + runif(n * B)) / 128
+  bg <- matrix(order(dev_risk)[1L + floor(length(dev_risk) * q)], nrow = n)
+  block <- function(ids) {
+    out <- matrix(0, n, length(D$vars), dimnames = list(v$DUPERSID, D$vars))
+    for (j in ids) {
+      set.seed(seed + j)
+      z <- train[bg[, j], , drop = FALSE]
+      last <- dev_risk[bg[, j]]
+      # Skip identical coordinates. Independently permute the remaining columns per person.
+      cells <- which(test != z, arr.ind = TRUE)
+      cells <- cells[order(cells[, 1], runif(nrow(cells))), , drop = FALSE]
+      steps <- sequence(tabulate(cells[, 1], nbins = n))
+      for (ix in split(seq_along(steps), steps)) {
+        ij <- cells[ix, , drop = FALSE]
+        i <- ij[, 1]
+        z[ij] <- test[ij]
+        next_risk <- predict_risk(z[i, , drop = FALSE])
+        at <- cbind(i, D$original[ij[, 2]])
+        out[at] <- out[at] + (next_risk - last[i])
+        last[i] <- next_risk
+      }
+      stopifnot(max(abs(last - risk)) < 1e-6)
+    }
+    out / length(ids)
+  }
+  workers <- if (.Platform$OS.type == "windows") 1L else getOption("meps.workers", 1L)
+  jobs <- split(seq_len(B), rep(1:8, each = B / 8))
+  parts <- parallel::mclapply(jobs, block, mc.cores = workers, mc.set.seed = FALSE)
+  stopifnot(all(vapply(parts, is.matrix, logical(1))))
+  phi <- Reduce("+", parts) / length(parts)
+  base <- rowMeans(matrix(dev_risk[bg], nrow = n))
+  err <- max(abs(rowSums(phi) + base - risk))
+  stopifnot(is.finite(err), err < 1e-6)
+  importance <- function(x) drop(crossprod(w, abs(x))) / sum(w)
+  halves <- cbind(importance(Reduce("+", parts[1:4]) / 4),
+                  importance(Reduce("+", parts[5:8]) / 4))
+  list(phi = phi, importance = sort(importance(phi), decreasing = TRUE),
+       halves = halves, simulations = B, background_n = length(unique(as.vector(bg))),
+       baseline = base, full_mean = mean(dev_risk), max_error = err)
+}
+shap <- list(annual = explain(id), early = explain("timing"))
+```
+
+```{r store-07, include=FALSE}
+# Check all paired changes against the survey replicates used for RQ2.
+for (k in c(id, "timing")) {
+  z <- if (k == id) annual else timing
+  for (s in c(keys, "Change")) {
+    rows <- subset(z$rates, group == "Overall" & set == s & metric %in% c("Brier", "AUROC", "AP"))
+    expected <- rq2$results[[k]]$estimates[[if (s == "Change") "change" else s]]
+    stopifnot(nrow(rows) == 3L, max(abs(as.matrix(rows[c("estimate", "lower", "upper")]) -
+      expected[rows$metric, 1:3])) < 1e-9)
+  }
+}
+valid <- unlist(lapply(c(list(annual, timing), needs, secondary), function(a)
+  c(a$rates$valid, a$gaps$valid)))
+invalid <- sum(cfg$bootstrap_final - valid, na.rm = TRUE)
+ed_category <- dat$ed_cat[val]
+ed_by_income <- function(s) {
+  index <- split(seq_len(nrow(v)), list(factor(v$income, income), ed_category))
+  do.call(rbind, lapply(index, function(i) data.frame(
+    Income = as.character(v$income[i[1]]), Visits = as.character(ed_category[i[1]]),
+    N = length(i), Mean_pp = 100 * weighted.mean(s$phi[i, "ed_y1"], w[i]))))
+}
+ed <- lapply(shap, ed_by_income)
+rq3 <- list(checkpoint = rq2$checkpoint, seed = seed, selected = id, rates = models$rates,
+  ids = v$DUPERSID, screening = screen, annual = annual, timing = timing,
+  needs = needs, secondary = secondary, selection = selection, shap = shap,
+  ed = ed, invalid = invalid, R = R.version.string, xgboost = as.character(packageVersion("xgboost")))
+saveRDS(rq3, file_for("rq3_analysis"))
+```
+
+```{r figures-07, include=FALSE}
+dir.create(paths$output, showWarnings = FALSE, recursive = TRUE)
+ink <- "#163556"
+green <- "#006D64"
+orange <- "#AA4811"
+jpeg_pair <- function(name, plot_pair) {
+  path <- file.path(paths$output, paste0(name, ".jpeg"))
+  jpeg(path, width = 10.6, height = 4.6, units = "in", res = params$figure_dpi, quality = 98)
+  on.exit(dev.off())
+  par(mfrow = c(1, 2), family = "sans", las = 1, fg = ink, col.axis = ink,
+      col.lab = ink, col.main = ink, bty = "n", mgp = c(2.15, .55, 0), tcl = -.2)
+  plot_pair()
+  path
+}
+screen_plot <- jpeg_pair("rq3_screening", function() {
+  for (k in 1:2) {
+    x <- if (k == 1) subset(annual$rates, metric == "Sensitivity") else needs$annual$rates
+    x <- x[x$set == "Change", ]
+    y <- c(3, 2, 1, 4.35)
+    color <- c(green, orange)[k]
+    par(mar = c(4.2, 4.8, 3, 1))
+    plot(0, type = "n", xlim = c(-16, 16), ylim = c(.55, 4.95), axes = FALSE,
+         xlab = "Change in flagging rate (percentage points)", ylab = "")
+    ticks <- seq(-15, 15, 5)
+    abline(v = ticks, col = "#E1E8ED")
+    abline(h = 3.65, col = "#B5C6D1")
+    abline(v = 0, col = ink, lty = 2)
+    axis(1, ticks)
+    axis(2, y, x$group, tick = FALSE)
+    segments(100 * x$lower, y, 100 * x$upper, y, col = color, lwd = 2)
+    points(100 * x$estimate, y, pch = c(16, 16, 16, 18), cex = 1.35, col = color)
+    text(100 * x$estimate, y + .28, sprintf("%+.2f", 100 * x$estimate), col = color, font = 2)
+    title(c("A   Adults with a year 2 ED visit", "B   Adults with high baseline needs")[k],
+          adj = 0, cex.main = 1.05)
+  }
+})
+shap_plot <- jpeg_pair("rq3_contributions", function() {
+  labels <- setNames(c("Age", "Sex", "Race and ethnicity", "Marital status", "Region",
+    "Income", "Education", "Employment", "Physical health", "Mental health",
+    "Activity limitation", "Hypertension", "Diabetes", "Coronary disease", "Stroke",
+    "Asthma", "Cancer", "Arthritis", "High cholesterol", "Insurance", "Usual care",
+    "ED visits", "Office visits", "Outpatient visits", "Inpatient stays", "Prescription fills"),
+    sap$features$B)
+  par(mar = c(4.2, 8.1, 3, .5))
+  x <- rev(head(shap$annual$importance, 10)) * 100
+  color <- ifelse(names(x) %in% setdiff(sap$features$B, sap$features$A), green, "#587997")
+  y <- barplot(x, horiz = TRUE, names.arg = labels[names(x)], cex.names = .88,
+    border = NA, col = color, xlim = c(0, max(x) * 1.24), xlab = "Mean absolute contribution (pp)")
+  text(x, y, sprintf("%.2f", x), pos = 4, cex = .88)
+  title("A   Global importance", adj = 0, cex.main = 1.05)
+  par(mar = c(4.2, 4, 3, 1))
+  colors <- c(green, orange, "#47479C")
+  offsets <- c(-.09, 0, .09)
+  plot(0, type = "n", xaxt = "n", xlim = c(.55, 3.45), ylim = c(-4, 23),
+       xlab = "Year 1 ED visits", ylab = "")
+  axis(1, 1:3, levels(ed_category))
+  mtext("Mean signed contribution (pp)", side = 2, line = 2.3, las = 0)
+  abline(h = 0, col = "#8598A8", lty = 2)
+  for (j in 1:3) {
+    z <- ed$annual[ed$annual$Income == income[j], ]
+    points(match(z$Visits, levels(ed_category)) + offsets[j], z$Mean_pp,
+      pch = c(16, 17, 15)[j], cex = 1.35, col = colors[j])
+  }
+  legend("topleft", income, horiz = TRUE, col = colors, pch = c(16, 17, 15),
+         bty = "n", cex = .9, x.intersp = .6)
+  title("B   Prior ED contribution by income", adj = 0, cex.main = 1.05)
+})
+```
+
+```{r tables-07, include=FALSE}
+kable <- function(x) knitr::kable(x, row.names = FALSE, digits = 3)
+display <- function(x, keep = unique(x$metric)) {
+  x <- x[x$metric %in% keep, ]
+  rate <- x$metric %in% c("FNR", "AbsoluteFNR", "FPR", "Sensitivity", "Flag")
+  fmt <- function(y) ifelse(rate, sprintf("%.*f", ifelse(is.finite(y) & abs(y) < 0.00005, 4L, 2L), 100 * y), sprintf("%.4f", y))
+  point <- fmt(x$estimate)
+  cell <- ifelse(is.na(x$lower), point, paste0(point, " [", fmt(x$lower), ", ", fmt(x$upper), "]"))
+  label <- ifelse(x$reference == "", x$group, paste(x$group, "vs", x$reference))
+  first <- x$set == "A"
+  data.frame(Group = label[first], Metric = x$metric[first], A = cell[first],
+    B = cell[x$set == "B"], Change = cell[x$set == "Change"])
+}
+counts <- function(a) unique(a$rates[c("group", "n", "cases")])
+contrast <- function(a) display(subset(a$gaps, group == "Low"), "FNR")[, 3:5]
+checks <- c(list(Main = annual, Timing = timing),
+  secondary[c("logistic", "elastic_net", "random_forest", "repeat_ed", "unweighted",
+              "cap10", "cap30", "no_income", "panel26", "pooled")])
+table_checks <- data.frame(Analysis = c("Annual", "Early", "Logistic", "Elastic net",
+  "Random forest", "S1. Repeat ED", "S2. Unweighted", "S3. Target 10%", "S3. Target 30%",
+  "S4. No income", "S6. Panel 26", "Pooled strata"), do.call(rbind, lapply(checks, contrast)))
+```
+
+## 7.1 | Differences in screening errors
+
+Panel 28 comprises `r nrow(v)` adults with `r sum(v$ED_any)` year 2 emergency department (ED)
+cases. The annual comparison uses 21 predictors in Set A. Set B adds five year 1
+utilization counts. The early comparison drops eight annual diagnosis indicators
+from both sets. Each XGBoost model uses its own development cutoff. Tied scores
+at the cutoff count as flagged.
+
+### Primary contrast
+
+The prespecified endpoint is the change in the low minus high false negative
+rate (FNR) gap at a 20% target. All changes equal B minus A. Rates are percentages.
+Differences between rates are percentage points (pp). Brackets show paired 95%
+percentile intervals. AbsoluteFNR takes the absolute value of each set's gap before
+differencing. FlagRatio divides the first group's flagging rate by the reference rate.
+
+```{r gap-07}
+kable(display(subset(annual$gaps, group == "Low")))
+```
+
+### Screening thresholds and realized coverage
+
+Thresholds are probabilities. Coverage uses validation weights.
+
+```{r cutoffs-07}
+kable(do.call(rbind, lapply(c(id, "timing"), function(k) {
+  a <- screen[[k]]
+  data.frame(Model = k, Target = models$rates, Cut_A = sprintf("%.6f", a$cuts[, 1]), Cut_B = sprintf("%.6f", a$cuts[, 2]),
+    A_pct = 100 * a$achieved[, 1], B_pct = 100 * a$achieved[, 2])
+})))
+```
+
+### Annual models by income
+
+Counts are unweighted. FNR and sensitivity use cases. The false positive rate
+(FPR) uses noncases. Flag uses all members of the indicated group.
+AP is average precision with tied scores grouped. OE is the weighted ratio of
+observed to expected cases. Performance measures and ratios use their original scales.
+
+```{r rates-07}
+kable(counts(annual))
+kable(display(annual$rates, c("FNR", "Sensitivity", "FPR", "Flag")))
+kable(display(annual$rates, c("AUROC", "AP", "Brier", "OE")))
+```
+
+### Early models by income
+
+```{r time-07}
+kable(display(timing$rates, c("FNR", "FPR", "Flag")))
+kable(display(subset(timing$gaps, group == "Low")))
+```
+
+## 7.2 | High baseline health needs
+
+Annual eligibility requires fair or poor physical health, activity limitation
+or at least three chronic diagnoses. Early eligibility uses the first two
+criteria with the early models. Cases are shown for precision checks. The
+denominator includes all qualifying adults regardless of subsequent ED use.
+Records with unresolved eligibility are omitted from the corresponding need
+analysis only.
+
+### Annual definition
+
+`r sum(is.na(v$high_need))` unresolved records.
+
+```{r annual-07}
+kable(counts(needs$annual))
+kable(display(rbind(needs$annual$rates, needs$annual$gaps)))
+```
+
+### Early definition
+
+`r sum(is.na(early))` unresolved records. Comparisons involving fewer than 100 cases
+in either group are descriptive.
+
+```{r early-07}
+kable(counts(needs$early))
+kable(display(rbind(needs$early$rates, needs$early$gaps)))
+```
+
+### Change in screening by denominator
+
+Annual models. Panel A uses adults with a year 2 ED visit. Panel B uses adults
+meeting the high-need definition. The populations overlap. Lines show pointwise
+95% intervals for B minus A. Overall rows are supplementary summaries.
+
+```{r screen-figure-07, out.width="100%", fig.alt="Paired changes in screening by income and denominator"}
+knitr::include_graphics(screen_plot)
+```
+
+## 7.3 | Probability-scale model attribution
+
+Set B uses 256 random feature orderings per adult with stratified background
+draws from the empirical development distribution. Each path changes encoded
+columns from the background to the individual's values. Signed contributions
+are summed by source feature before survey-weighted aggregation. The ED count
+enters the model as a raw count. Categories are used for display.
+
+```{r shap-figure-07, out.width="100%", fig.alt="Global importance and contributions of prior ED visits"}
+knitr::include_graphics(shap_plot)
+```
+
+The annual plot highlights prior use in green. Global importance is mean absolute
+SHAP in pp. The ED table uses signed mean SHAP in pp. Dashes indicate excluded features.
+
+```{r shap-tables-07}
+features <- names(shap$annual$importance)
+kable(data.frame(Feature = features, Annual = 100 * shap$annual$importance,
+  Early = ifelse(features %in% names(shap$early$importance),
+                 sprintf("%.3f", 100 * shap$early$importance[features]), "-")))
+kable(data.frame(ed$annual[1:3], Annual = ed$annual$Mean_pp, Early = ed$early$Mean_pp))
+```
+
+## Supporting analyses
+
+### Low minus high FNR gap
+
+Each row uses the original target unless otherwise specified. S1 counts two
+or more ED visits. The pooled-strata check combines 2053 and 2052 for variance
+estimation only.
+
+```{r checks-07}
+kable(table_checks)
+kable(counts(secondary$repeat_ed))
+kable(display(secondary$repeat_ed$rates, "FNR"))
+```
+
+### Other algorithms by income
+
+```{r families-07}
+kable(do.call(rbind, lapply(setdiff(sap$algorithms, id), function(k)
+  data.frame(Algorithm = k, display(secondary[[k]]$rates, "FNR")))))
+```
+
+### S5 | Selection at year end
+
+The frozen Step 4 comparison reports observed sample sizes, weighted mean age,
+low-income percentage and high-need percentage.
+
+```{r select-07}
+kable(selection)
+```
+
+```{r secondary-07, results="asis"}
+for (k in c("insurance", "race", "bands")) {
+  a <- secondary[[k]]
+  cat("\n\n### ", switch(k, insurance = "Insurance", race = "Race and ethnicity",
+                     bands = "S7 | Five income bands"), "\n\n", sep = "")
+  print(kable(counts(a)))
+  cat("\n\n")
+  print(kable(display(a$rates, if (k == "bands") "FNR" else unique(a$rates$metric))))
+  cat("\n\n")
+  print(kable(display(a$gaps, if (k == "bands") "FNR" else c("FNR", "FPR", "FlagRatio"))))
+  cat("\n\n")
+}
+```
+
+## Estimation checks
+
+All estimates use longitudinal weights. Paired intervals use 500 common
+stratified PSU draws conditional on the frozen models and thresholds. The
+primary scheme holds the single PSU in stratum 2053 fixed. At least 475 valid
+draws are required. The count of invalid metric and contrast replicates is `r invalid`.
+Undefined ratios from zero denominators are omitted. S1 income gaps and
+groups with fewer than 100 cases receive point estimates only. All contrasts
+other than the primary endpoint are secondary or exploratory.
+
+```{r accuracy-07}
+kable(do.call(rbind, lapply(names(shap), function(k) {
+  s <- shap[[k]]
+  data.frame(Design = k, Background_N = s$background_n,
+    Empirical_mean = sprintf("%.6f", s$full_mean), Sampled_mean = sprintf("%.6f", mean(s$baseline)),
+    Max_error = format(s$max_error, scientific = TRUE))
+})))
+```
+
+`r R.version.string`. XGBoost `r rq3$xgboost`. Seed `r seed`.

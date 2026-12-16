@@ -1,0 +1,93 @@
+---
+title: "MEPS-ED | 02 Cohort Flow and Sample Selection"
+output: html_document
+---
+
+```{r inherit-02, include=FALSE}
+# Isolate setup chunk labels when several steps run in one R session.
+.meps_chunks <- knitr::knit_code$get()
+knitr::knit_code$restore()
+tryCatch(
+  knitr::knit_child("00_setup.Rmd", quiet = TRUE, envir = environment()),
+  finally = knitr::knit_code$restore(.meps_chunks)
+)
+rm(.meps_chunks)
+```
+
+```{r check-cohort, message=FALSE, error=FALSE}
+library(dplyr)
+
+x <- readRDS(file.path(paths$derived, "meps_support.rds"))$cohort
+d <- readRDS(file.path(paths$derived, "meps_clean.rds"))
+
+# Reconstruct the sequential eligibility criteria from the source fields.
+x <- x |>
+  mutate(
+    age_ok = !is.na(age) & age >= params$min_age,
+    rounds_ok = age_ok & ALL5RDS == 1,
+    weight_ok = rounds_ok & is.finite(LONGWT) & LONGWT > 0,
+    eligible = weight_ok & is.finite(ED_count_observed) &
+      ED_count_observed >= 0 & ED_count_observed == floor(ED_count_observed)
+  )
+
+# Match participants by ID, independently of row order.
+i <- match(d$DUPERSID, x$DUPERSID)
+stopifnot(
+  !anyNA(x$DUPERSID), !anyNA(d$DUPERSID),
+  !anyDuplicated(x$DUPERSID), !anyDuplicated(d$DUPERSID),
+  all(x$ALL5RDS %in% 0:1), all(x$age_ok == x$adult),
+  all(x$eligible == x$included),
+  setequal(d$DUPERSID, x$DUPERSID[x$eligible]),
+  all(d$PANEL == x$PANEL[i]), all(d$ED_count == x$ED_count_observed[i]),
+  all(d$ED_any == (d$ED_count >= 1)), all(d$ED_multiple == (d$ED_count >= 2)),
+  setequal(d$PANEL[d$split == "development"], params$development_panels),
+  setequal(d$PANEL[d$split == "validation"], params$validation_panel),
+  all(d$split %in% c("development", "validation"))
+)
+```
+
+```{r cohort-flow, error=FALSE}
+# Count each exclusion at the first unmet criterion.
+count_stages <- function(z) {
+  n <- with(z, c(nrow(z), sum(!is.na(age)), sum(age_ok), sum(rounds_ok),
+                 sum(weight_ok), sum(eligible)))
+  tibble(
+    stage = c("Source records", "Year 1 age available", "Adults",
+              "All five rounds", "Positive weight", "Valid year 2 ED count"),
+    excluded = c(NA_integer_, -diff(n)),
+    retained = n
+  )
+}
+
+overall <- count_stages(x)
+by_panel <- x |> group_by(PANEL) |> group_modify(~ count_stages(.x)) |> ungroup()
+
+# Use the single primary reason assigned in Step 1, since raw flags overlap.
+incomplete <- filter(x, age_ok, !rounds_ok)
+reasons <- with(incomplete, addmargins(table(followup, PANEL)))
+
+count_events <- function(z) {
+  summarise(z, n = n(), ED_any_n = sum(ED_any), ED_multiple_n = sum(ED_multiple),
+            .groups = "drop")
+}
+
+panels <- d |> group_by(PANEL, split) |> count_events()
+samples <- d |> group_by(split) |> count_events()
+
+stopifnot(
+  all(overall$excluded[-1] >= 0),
+  sum(overall$excluded, na.rm = TRUE) + nrow(d) == nrow(x),
+  reasons["Sum", "Sum"] == overall$excluded[overall$stage == "All five rounds"],
+  all(incomplete$selection == incomplete$followup),
+  identical(by_panel$retained[by_panel$stage == "Valid year 2 ED count"], panels$n),
+  sum(samples$n) == nrow(d)
+)
+
+flow <- list(overall = overall, by_panel = by_panel, reasons = reasons,
+             panels = panels, samples = samples)
+saveRDS(flow, file.path(paths$derived, "cohort_flow.rds"))
+
+knitr::kable(overall, caption = "Sequential selection (unweighted)")
+knitr::kable(reasons, caption = "Primary reason for incomplete follow-up among adults")
+knitr::kable(samples, caption = "Participants with one or more and two or more ED visits in year 2")
+```

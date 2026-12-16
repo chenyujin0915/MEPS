@@ -1,0 +1,204 @@
+---
+title: "Emergency department use among U.S. adults"
+subtitle: "MEPS panels 26 to 28 | Descriptive analysis, 2021 to 2024"
+output: html_document
+---
+
+```{r inherit-03, include=FALSE}
+# Isolate setup chunk labels across repeated runs.
+.meps_chunks <- knitr::knit_code$get()
+knitr::knit_code$restore()
+tryCatch(
+  knitr::knit_child("00_setup.Rmd", quiet = TRUE, envir = environment()),
+  finally = knitr::knit_code$restore(.meps_chunks)
+)
+rm(.meps_chunks)
+knitr::opts_chunk$set(echo = FALSE, error = FALSE, message = FALSE)
+```
+
+```{r survey-inputs}
+library(dplyr)
+library(survey)
+
+read_step <- function(file) readRDS(file.path(paths$derived, file))
+support <- read_step("meps_support.rds")
+d <- read_step("meps_clean.rds")
+flow <- read_step("cohort_flow.rds")
+
+# Retain the full sampling frame before restricting each design to eligible adults.
+x <- support$cohort
+id <- match(d$DUPERSID, x$DUPERSID)
+stopifnot(
+  !anyDuplicated(x$DUPERSID), !anyDuplicated(d$DUPERSID),
+  setequal(d$DUPERSID, x$DUPERSID[x$included]),
+  all(vapply(names(d), function(v) identical(d[[v]], x[[v]][id]), logical(1))),
+  !anyNA(d[c("income", "ED_any", "ED_multiple", "ED_count")]),
+  all(x$LONGWT > 0), !anyNA(x[c("VARSTR", "VARPSU")])
+)
+
+make_design <- function(data, weight) {
+  des <- svydesign(ids = ~VARPSU, strata = ~VARSTR, weights = weight,
+                   data = data, nest = TRUE)
+  subset(des, included)
+}
+
+designs <- list(
+  overall = make_design(x, ~wt_rq1),
+  development = make_design(filter(x, split == "development"), ~wt_dev),
+  validation = make_design(filter(x, split == "validation"), ~wt_val)
+)
+
+continuous <- c("age", "chronic_count", "ed_y1", "office_y1", "outpatient_y1",
+                "inpatient_y1", "rx_y1", "ED_count")
+variables <- c(support$features$B, "income5", "chronic_count", "high_need",
+               "ed_cat", "inpatient_cat", "ED_count", "ED_any", "ED_multiple")
+```
+
+```{r weighted-statistics}
+# Use a separate observed denominator for each variable.
+describe_one <- function(v, des) {
+  y <- des$variables[[v]]
+  f <- reformulate(v)
+  valid <- sum(!is.na(y))
+  est <- as.numeric(coef(svymean(f, des, na.rm = TRUE)))
+
+  if (v %in% continuous) {
+    row <- tibble(level = "Mean (SD)", n = valid, mean = est,
+                  sd = sqrt(as.numeric(coef(svyvar(f, des, na.rm = TRUE)))))
+  } else if (is.factor(y)) {
+    row <- tibble(level = levels(y), n = as.integer(table(y)), pct = 100 * est)
+  } else {
+    stopifnot(all(na.omit(y) %in% 0:1))
+    row <- tibble(level = "Yes", n = sum(y == 1, na.rm = TRUE), pct = 100 * est)
+  }
+
+  mutate(row, variable = v, n_valid = valid, n_missing = length(y) - valid,
+         .before = 1)
+}
+
+describe_domain <- function(des, group) {
+  if (group != "All") des <- subset(des, income == group)
+  out <- bind_rows(lapply(variables, describe_one, des = des))
+
+  # Estimate logit-scale confidence intervals for both year 2 outcomes.
+  ci <- lapply(c("ED_any", "ED_multiple"), function(v) {
+    p <- svyciprop(reformulate(v), des, method = "xlogit", level = params$conf_level)
+    limits <- as.numeric(confint(p))
+    tibble(variable = v, lower = 100 * limits[1], upper = 100 * limits[2])
+  })
+
+  out |>
+    left_join(bind_rows(ci), by = "variable") |>
+    mutate(income_group = group, .before = 1)
+}
+
+describe_sample <- function(des) {
+  # Panel 28 has one single-PSU stratum. Restore the session options on exit.
+  old <- options(survey.lonely.psu = "adjust", survey.adjust.domain.lonely = FALSE)
+  on.exit(options(old), add = TRUE)
+  groups <- c("All", rev(levels(d$income)))
+  bind_rows(lapply(groups, function(g) describe_domain(des, g)))
+}
+
+stats_long <- bind_rows(lapply(designs, describe_sample), .id = "sample")
+events <- stats_long |>
+  filter(variable %in% c("ED_any", "ED_multiple")) |>
+  select(sample, income_group, variable, n_valid, n, pct, lower, upper)
+```
+
+```{r check-and-save}
+# Reconcile the unweighted counts with Step 2.
+check <- events |>
+  filter(income_group == "All", sample != "overall") |>
+  left_join(flow$samples, by = c("sample" = "split"), suffix = c("", "_flow"))
+
+stopifnot(
+  nrow(check) == 2L * nrow(flow$samples), all(check$n_valid == check$n_flow),
+  all(check$n == ifelse(check$variable == "ED_any", check$ED_any_n, check$ED_multiple_n)),
+  all(events$lower <= events$pct & events$pct <= events$upper),
+  all(is.finite(stats_long$pct) | (is.finite(stats_long$mean) & is.finite(stats_long$sd)))
+)
+
+descriptive <- list(characteristics = stats_long, events = events,
+                    conf_level = params$conf_level)
+saveRDS(descriptive, file.path(paths$derived, "descriptive.rds"))
+```
+
+## Year 2 emergency department visits by income
+
+```{r summary-values}
+risks <- filter(events, sample == "overall", variable == "ED_any")
+risk <- function(g) risks$pct[risks$income_group == g]
+```
+
+Across the three panels, **`r sprintf("%.2f%%", risk("All"))`** of adults had at least one emergency department (ED) visit in year 2. The unadjusted difference between the low- and high-income groups was **`r sprintf("%.2f", risk("Low") - risk("High"))` percentage points**.
+
+The first count gives the group size. The second counts people who met the visit threshold. Percentages and confidence intervals account for the survey design. Income groups use family income as a percentage of the federal poverty level (FPL). Low income is below 200% of FPL, middle income is 200% to below 400%, and high income is 400% or more.
+
+```{r ed-results}
+ed_table <- events |>
+  transmute(Sample = tools::toTitleCase(sample), Income = income_group,
+            Outcome = if_else(variable == "ED_any", "1+ visits", "2+ visits"),
+            Group = formatC(n_valid, format = "d", big.mark = ","),
+            Cases = formatC(n, format = "d", big.mark = ","),
+            Weighted = sprintf("%.2f%%", pct),
+            CI = sprintf("%.2f%% to %.2f%%", lower, upper))
+names(ed_table)[7] <- sprintf("%g%% CI", 100 * params$conf_level)
+knitr::kable(ed_table, format = "html", align = "lllrrrr")
+```
+
+## Participant characteristics
+
+Continuous variables show weighted means (SD). Categorical variables show unweighted counts (weighted percentages). Binary rows show positive responses. Each estimate uses participants with observed data for the corresponding variable. NH denotes non-Hispanic. High health care needs indicate fair or poor physical health, an activity limitation, or at least three of the eight chronic conditions.
+
+```{r descriptive-tables}
+labels <- c(
+  physical_health = "Physical health", mental_health = "Mental health",
+  activity_limitation = "Activity limitation", high_cholesterol = "High cholesterol",
+  age = "Age, years", race_ethnicity = "Race and ethnicity", marital = "Marital status",
+  income5 = "MEPS income group", chd = "Coronary heart disease",
+  usual_care = "Usual source of care", high_need = "High health care needs",
+  chronic_count = "Chronic conditions", ed_y1 = "ED visits, year 1",
+  office_y1 = "Office visits, year 1", outpatient_y1 = "Hospital outpatient visits, year 1",
+  inpatient_y1 = "Hospital discharges, year 1", rx_y1 = "Prescription fills, year 1",
+  ed_cat = "ED visits by category, year 1", inpatient_cat = "Discharges by category, year 1",
+  ED_count = "ED visits, year 2", ED_any = "Any ED visit, year 2",
+  ED_multiple = "Two or more ED visits, year 2"
+)
+
+display <- stats_long |>
+  mutate(
+    label = coalesce(unname(labels[variable]), tools::toTitleCase(gsub("_", " ", variable))),
+    Characteristic = if_else(level %in% c("Yes", "Mean (SD)"), label,
+                             paste(label, level, sep = ", ")),
+    value = if_else(is.na(pct), sprintf("%.2f (%.2f)", mean, sd),
+                    sprintf("%s (%.1f%%)", formatC(n, format = "d", big.mark = ","), pct))
+  )
+
+show_table <- function(z, column) {
+  wide <- reshape(as.data.frame(z[c("Characteristic", column, "value")]),
+                  idvar = "Characteristic", timevar = column, direction = "wide")
+  names(wide) <- tools::toTitleCase(sub("^value[.]", "", names(wide)))
+  knitr::kable(wide, format = "html", row.names = FALSE, align = "lrrr")
+}
+```
+
+### Overall, development and validation samples
+
+Panels 26 and 27 form the development sample. Panel 28 provides independent validation.
+
+```{r table-by-sample}
+show_table(filter(display, income_group == "All"), "sample")
+```
+
+### Income groups across all three panels
+
+```{r table-by-income}
+show_table(filter(display, sample == "overall", income_group != "All",
+                  !variable %in% c("income", "income5")), "income_group")
+```
+
+## Estimation details
+
+The pooled analysis uses LONGWT divided by three. The development sample uses LONGWT divided by two. The validation sample uses LONGWT. All designs retain the original VARSTR and VARPSU codes. Stratum 2053 in Panel 28 has one sampled PSU. The analysis uses the survey package's single-PSU adjustment for variance estimation. Confidence intervals use a logit transformation and survey design degrees of freedom. The estimates describe observed differences without covariate adjustment.
+

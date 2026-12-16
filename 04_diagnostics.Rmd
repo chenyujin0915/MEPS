@@ -1,0 +1,401 @@
+---
+title: "MEPS-ED | Diagnostic assessment"
+subtitle: "Checkpoint 1 | Panels 26 to 28"
+output: html_document
+---
+
+```{r inherit-04, include=FALSE}
+.meps_chunks <- knitr::knit_code$get()
+knitr::knit_code$restore()
+tryCatch(
+  knitr::knit_child("00_setup.Rmd", quiet = TRUE, envir = environment()),
+  finally = knitr::knit_code$restore(.meps_chunks)
+)
+rm(.meps_chunks)
+knitr::opts_chunk$set(echo = FALSE, error = FALSE, message = FALSE)
+```
+
+```{r inputs-04}
+library(dplyr)
+load_data <- function(name) readRDS(file.path(paths$derived, name))
+d <- load_data("meps_clean.rds")
+s <- load_data("meps_support.rds")
+flow <- load_data("cohort_flow.rds")
+events <- load_data("descriptive.rds")$events
+f <- s$features
+x <- s$cohort
+a <- d[d$split == "development", ]
+b <- d[d$split == "validation", ]
+idx <- match(d$DUPERSID, x$DUPERSID)
+stopifnot(
+  !anyDuplicated(d$DUPERSID), setequal(d$DUPERSID, x$DUPERSID[x$included]),
+  all(vapply(names(d), function(v) identical(d[[v]], x[[v]][idx]), logical(1))),
+  !anyNA(d[c("income", "ED_any", "ED_multiple", "ED_count", "DUID", "LONGWT")]),
+  all(d$ED_any == (d$ED_count >= 1)), all(d$ED_multiple == (d$ED_count >= 2)),
+  all(d$LONGWT > 0 & is.finite(d$LONGWT)), all(d$wt_rq1 == d$LONGWT / 3),
+  all(a$wt_dev == a$LONGWT / 2), all(b$wt_val == b$LONGWT),
+  setequal(a$PANEL, params$development_panels), all(b$PANEL == params$validation_panel),
+  !length(intersect(a$DUID, b$DUID)), nrow(a) + nrow(b) == nrow(d),
+  all(lengths(f) == c(21, 26, 26)), identical(head(f$B, length(f$A)), f$A),
+  identical(head(f$B_reg, length(f$A)), f$A)
+)
+groups <- list(Overall = d, Development = a, Validation = b)
+by_group <- function(lst, fun) bind_rows(lapply(lst, fun), .id = "sample")
+show <- function(z, digits = 2) {
+  names(z) <- gsub("_", " ", names(z))
+  knitr::kable(z, format = "html", digits = digits, row.names = FALSE)
+}
+ess <- function(w) sum(w)^2 / sum(w^2)
+dx <- c("hypertension", "diabetes", "chd", "stroke", "asthma", "cancer",
+        "arthritis", "high_cholesterol")
+timing_sets <- lapply(f, setdiff, y = dx)
+rq1 <- c(setdiff(f$A, c("education", "employment")), "panel_factor")
+rq1_ok <- complete.cases(d[rq1])
+```
+
+## Decision at checkpoint 1
+
+**Proceed with all four questions.** Keep the annual feature comparison and require a second comparison without the eight diagnoses. Report the original year 1 health-need proxy alongside a Round 1 definition. Keep small subgroups descriptive. No validation predictions enter this assessment.
+
+## Cohort and event support
+
+Counts are unweighted. The last two percentages use the longitudinal survey weights. Effective sample sizes below reflect unequal weights only.
+
+```{r event-counts}
+counts <- function(z) {
+  y <- z$ED_any
+  w <- z$LONGWT
+  tibble(n = nrow(z), households = n_distinct(z$DUID), cases = sum(y),
+         noncases = sum(!y), repeat_cases = sum(z$ED_multiple),
+         pct = 100 * weighted.mean(y, w), repeat_pct = 100 * weighted.mean(z$ED_multiple, w))
+}
+sizes <- by_group(groups, counts)
+ref <- filter(events, variable == "ED_any", income_group == "All")
+stopifnot(all(tolower(sizes$sample) == ref$sample), all(sizes$n == ref$n_valid),
+          all(sizes$cases == ref$n), max(abs(sizes$pct - ref$pct)) < 1e-6,
+          all(sizes$repeat_cases[-1] == flow$samples$ED_multiple_n))
+show(sizes)
+```
+
+## Missing values and source codes
+
+Each denominator includes all members of the indicated sample. The 5% screen applies to the development sample. Unknown high need is tracked separately from predictor missingness.
+
+```{r missing-04}
+miss_vars <- c(f$B, "high_need")
+missingness <- function(z) {
+  m <- is.na(z[miss_vars])
+  tibble(variable = miss_vars, missing = colSums(m), pct = colMeans(m) * 100,
+         weighted_pct = 100 * as.numeric(crossprod(z$LONGWT, m)) / sum(z$LONGWT))
+}
+missing <- by_group(c(groups, split(d, d$PANEL)), missingness)
+missing_income <- by_group(split(d, d$income), missingness)
+complete <- by_group(groups, function(z) {
+  ok <- complete.cases(z[f$B])
+  tibble(complete_B = sum(ok), pct = mean(ok) * 100, unknown_need = sum(is.na(z$high_need)))
+})
+raw <- s$raw_codes[match(d$DUPERSID, s$raw_codes$DUPERSID), ]
+map <- filter(s$variable_map, variable %in% f$B)
+src <- setNames(map$source[match(f$B, map$variable)], f$B)
+codes <- bind_rows(lapply(f$B, function(v) {
+  y <- raw[[src[[v]]]]
+  bad <- is.na(y) | y < 0 | (v == "education" & y == 8) | (v == "marital" & y == 6)
+  stopifnot(all(bad == is.na(d[[v]])))
+  if (any(bad)) count(tibble(variable = v, source = src[[v]], code = y[bad]), variable, source, code)
+}))
+stopifnot(all(raw$ERTOTY2 == d$ED_count), all(raw$POVLEVY1 == d$fpl_pct),
+          all(d$income[d$fpl_pct < 0] == "Low"))
+show(complete)
+```
+
+```{r missing-table}
+show(filter(missing, sample == "Development", missing > 0) |> arrange(desc(pct)))
+```
+
+### Special codes in the selected cohort
+
+Codes -7, -8 and -15 denote refusal, unknown response and inability to compute. Degree code 8 is inapplicable. Negative income ratios other than the inapplicable code retain their original values.
+
+```{r codes-table}
+show(codes)
+```
+
+### Utilization tails
+
+The regression models group ED visits and discharges as 0, 1 or 2+. Other visit and prescription counts use log(1 + count). Tree models retain observed counts.
+
+```{r tails-04}
+tails <- by_group(groups, function(z) bind_rows(lapply(setdiff(f$B, f$A), function(v) {
+  y <- z[[v]]
+  stopifnot(all(is.finite(y) & y >= 0 & y == floor(y)))
+  tibble(variable = v, zero_pct = mean(y == 0) * 100, median = median(y),
+         p99 = unname(quantile(y, .99)), maximum = max(y))
+})))
+show(filter(tails, sample == "Development"))
+```
+
+## Sampling weights and strata
+
+Weight quantiles use the original LONGWT. The top 1% column shows the share of total weight held by the largest 1% of weights. PSU identifiers are nested within strata.
+
+```{r sampling-04}
+weights_summary <- by_group(groups, function(z) {
+  w <- z$LONGWT
+  psu <- distinct(z, VARSTR, VARPSU)
+  tibble(minimum = min(w), p50 = median(w), p99 = unname(quantile(w, .99)), maximum = max(w),
+         top_1_pct = 100 * sum(head(sort(w, decreasing = TRUE), ceiling(.01 * length(w)))) / sum(w),
+         Kish_n = ess(w), Kish_pct = 100 * ess(w) / length(w),
+         strata = n_distinct(z$VARSTR), PSUs = nrow(psu), singleton = sum(table(psu$VARSTR) == 1))
+})
+show(weights_summary)
+```
+
+## Income, insurance and race in Panel 28
+
+The 100-event rule determines reporting eligibility. Power for the paired contrast depends on discordant predictions. The effective case count reflects weights among cases. Need counts refer to participants who meet the original high-need definition.
+
+```{r subgroup-04}
+subgroups <- function(z) bind_rows(lapply(c("income", "insurance", "race_ethnicity", "income5"), function(v) {
+  z |> group_by(group = as.character(.data[[v]])) |>
+    summarise(variable = v, n = n(), cases = sum(ED_any), noncases = n - cases,
+              case_ESS = ess(LONGWT[ED_any == 1]), repeat_cases = sum(ED_multiple),
+              need = sum(high_need == 1, na.rm = TRUE), need_unknown = sum(is.na(high_need)),
+              .groups = "drop") |>
+    mutate(main = if_else(cases >= params$min_events, "Eligible", "Descriptive"),
+           S1 = if_else(repeat_cases >= params$min_events, "Eligible", "Descriptive"))
+}))
+subgroup <- by_group(groups, subgroups)
+show(filter(subgroup, sample == "Validation") |>
+       select(variable, group, n, cases, case_ESS, repeat_cases, need, main, S1), 1)
+```
+
+## Regression design and correlations
+
+Complete records support this diagnostic only. The development models use regression coding. RQ1 uses all three panels. Each design uses the longitudinal weights. Adjusted GVIF is the generalized variance inflation factor raised to 1/(2 df). Individual indicator VIFs depend on the reference level.
+
+```{r collinearity-04}
+matrix_check <- function(z, vars) {
+  keep <- complete.cases(z[vars])
+  mat <- model.matrix(reformulate(vars), z[keep, vars, drop = FALSE])
+  block <- attr(mat, "assign")[-1]
+  X <- mat[, -1, drop = FALSE]
+  R <- cov.wt(X, wt = z$LONGWT[keep], cor = TRUE)$cor
+  stopifnot(qr(mat)$rank == ncol(mat), all(is.finite(R)))
+  inv <- solve(R)
+  logdet <- function(M) as.numeric(determinant(M, logarithm = TRUE)$modulus)
+  gv <- vapply(seq_along(vars), function(j) {
+    k <- block == j
+    exp((logdet(R[k, k, drop = FALSE]) + logdet(inv[k, k, drop = FALSE])) / (2 * sum(k)))
+  }, numeric(1))
+  pairs <- which(upper.tri(R) & outer(block, block, "!="), arr.ind = TRUE)
+  top <- pairs[which.max(abs(R[pairs])), ]
+  list(summary = tibble(n = nrow(X), columns = ncol(mat), rank = qr(mat)$rank,
+                        max_VIF = max(diag(inv)), max_adjusted_GVIF = max(gv),
+                        term = vars[which.max(gv)], max_abs_r = abs(R[top[1], top[2]])),
+       adjusted_gvif = setNames(gv, vars), vif = diag(inv), correlations = R,
+       strongest_pair = colnames(X)[top])
+}
+checks <- list(RQ1_M2 = matrix_check(d, rq1), A = matrix_check(a, f$A),
+               B = matrix_check(a, f$B_reg), A_time = matrix_check(a, timing_sets$A),
+               B_time = matrix_check(a, timing_sets$B_reg))
+rank_table <- by_group(checks, function(z) z$summary)
+show(rank_table, 3)
+```
+
+### Distribution shift across panels
+
+Weighted standardized mean differences use pooled within-group variance. Each categorical level is compared with all other levels. The second comparison describes transport to Panel 28 and does not select features.
+
+```{r drift-04}
+moments <- function(y, w) {
+  keep <- !is.na(y)
+  w <- w[keep] / sum(w[keep])
+  y <- y[keep]
+  M <- if (is.factor(y)) sapply(levels(y), function(k) as.numeric(y == k)) else cbind(value = y)
+  mu <- colSums(M * w)
+  tibble(level = colnames(M), mu = mu, variance = colSums(sweep(M, 2, mu)^2 * w))
+}
+compare <- function(left, right) bind_rows(lapply(union(f$B, f$B_reg), function(v) {
+  l <- moments(left[[v]], left$LONGWT)
+  r <- moments(right[[v]], right$LONGWT)
+  scale <- sqrt((l$variance + r$variance) / 2)
+  stopifnot(identical(l$level, r$level), all(scale > 0))
+  tibble(variable = v, level = l$level, left_mean = l$mu, right_mean = r$mu,
+         SMD = (r$mu - l$mu) / scale)
+}))
+drift <- bind_rows(P26_to_P27 = compare(filter(a, PANEL == 26), filter(a, PANEL == 27)),
+                   Dev_to_P28 = compare(a, b), .id = "comparison")
+show(drift |> group_by(comparison) |> slice_max(abs(SMD), n = 5) |> ungroup(), 3)
+```
+
+The only absolute difference above 0.10 between Panels 26 and 27 concerns log office visits. The largest absolute difference between development and validation is below 0.08. Both cutoffs describe these data.
+
+## Time ordering and source verification
+
+The source audit checks all three raw Stata files. A diagnosis age above year-end age is a timing flag, not proof of future information. Cancer has no comparable single age variable. The timing analysis removes all eight annual diagnoses from both feature sets.
+
+```{r timing-04}
+age_fields <- c(hypertension = "HIBPAGY1", diabetes = "DIABAGY1", chd = "CHDAGY1",
+                stroke = "STRKAGY1", asthma = "ASTHAGY1", arthritis = "ARTHAGY1",
+                high_cholesterol = "CHOLAGY1")
+files <- file.path(paths$raw, unique(map$file))
+read_timing <- function(file) {
+  need <- c("DUPERSID", "BEGRFY3", "ENDRFY3", "ERTOTY2", unname(src), unname(age_fields))
+  y <- haven::read_dta(file, col_select = all_of(need))
+  mutate(y, DUPERSID = as.character(DUPERSID), across(-DUPERSID, as.numeric))
+}
+audit <- bind_rows(lapply(files, read_timing))
+stopifnot(!anyDuplicated(audit$DUPERSID), setequal(audit$DUPERSID, x$DUPERSID))
+audit <- audit[match(d$DUPERSID, audit$DUPERSID), ]
+stopifnot(all(audit$ERTOTY2 == d$ED_count), !any(grepl("Y2", src)),
+          all(vapply(unname(src), function(v) all(raw[[v]] == audit[[v]]), logical(1))),
+          all(x$ENDRFY1[idx] == d$year1), all(x$ENDRFY2[idx] == d$year1),
+          all(audit$BEGRFY3 == d$year1), all(audit$ENDRFY3 == d$year2))
+flags <- sapply(names(age_fields), function(v) {
+  y <- audit[[age_fields[[v]]]]
+  d[[v]] %in% 1 & y > d$age
+})
+flagged <- rowSums(flags) > 0
+early_need <- as.integer(d$physical_health == "Fair" | d$physical_health == "Poor" |
+                         d$activity_limitation == 1)
+timing <- tibble(panel = d$PANEL, flagged, need = d$high_need, early_need) |>
+  group_by(panel) |>
+  summarise(n = n(), age_flags = sum(flagged), pct = mean(flagged) * 100,
+            high_need = sum(need == 1, na.rm = TRUE),
+            early_need = sum(early_need == 1, na.rm = TRUE), .groups = "drop")
+show(timing)
+```
+
+All third-round reference periods span the year boundary. MEPS permits further diagnosis questions during Round 3. The annual fields do not establish when a diagnosis first became available. Do not remove flagged people. The restricted comparison changes variables for all participants.
+
+```{r need-04}
+need_support <- tibble(income = b$income, original = b$high_need, early = early_need[d$split == "validation"]) |>
+  group_by(income) |> summarise(n = n(), original_need = sum(original %in% 1),
+    early_need = sum(early %in% 1), early_unknown = sum(is.na(early)), .groups = "drop")
+show(need_support)
+```
+
+## Follow-up and analysis denominators
+
+The S5 comparison includes adults in scope at the end of year 1 with a positive weight. Deaths in year 2 contribute observed follow-up only. The main outcome requires complete follow-up.
+
+```{r denominators-04}
+selection <- x |> filter(s5_baseline) |>
+  group_by(status = case_when(included ~ "Included", death_y2 ~ "Year 2 death",
+                              TRUE ~ "Other exclusion")) |>
+  summarise(n = n(), age = weighted.mean(age, LONGWT),
+            low_pct = 100 * weighted.mean(income == "Low", LONGWT),
+            need_pct = 100 * weighted.mean(high_need, LONGWT, na.rm = TRUE),
+            .groups = "drop")
+rq1_support <- d |> mutate(complete_M2 = rq1_ok) |>
+  group_by(income) |> summarise(n = n(), complete = sum(complete_M2),
+    cases = sum(ED_any[complete_M2]), missing_pct = 100 * mean(!complete_M2), .groups = "drop")
+show(selection)
+```
+
+```{r rq1-support}
+show(rq1_support)
+```
+
+## Household folds
+
+A fixed random permutation within each development panel assigns whole households to five folds. No outcome or validation data enter the assignment.
+
+```{r folds-04}
+set.seed(seed)
+folds <- a |> distinct(PANEL, DUID) |> arrange(PANEL, DUID) |> group_by(PANEL) |>
+  mutate(fold = sample(rep_len(seq_len(params$cv_folds), n()))) |> ungroup()
+a$fold <- folds$fold[match(a$DUID, folds$DUID)]
+stopifnot(!anyNA(a$fold), !anyDuplicated(folds$DUID), !any(folds$DUID %in% b$DUID))
+fold_support <- a |> group_by(fold) |>
+  summarise(n = n(), households = n_distinct(DUID), cases = sum(ED_any),
+            repeat_cases = sum(ED_multiple), P26_cases = sum(ED_any[PANEL == 26]),
+            wt_pct = 100 * weighted.mean(ED_any, wt_dev), .groups = "drop")
+# Check for unseen categorical levels at each training boundary.
+cats <- Filter(function(v) is.factor(d[[v]]), union(f$B, f$B_reg))
+covered <- function(train, test) all(vapply(cats, function(v)
+  all(na.omit(test[[v]]) %in% na.omit(train[[v]])), logical(1)))
+for (z in list(a, filter(a, PANEL == 26))) {
+  stopifnot(covered(z, b))
+  for (k in seq_len(params$cv_folds)) stopifnot(covered(z[z$fold != k, ], z[z$fold == k, ]))
+}
+show(fold_support)
+```
+
+## Paired bootstrap feasibility
+
+The primary design keeps the lone PSU in stratum 2053 at its original weight. A variance sensitivity check pools this stratum with 2052, retaining unique PSU identities. The check tests denominators without predicting risk or fitting a model.
+
+```{r resampling-04}
+key <- function(z) paste(z$VARSTR, z$VARPSU, sep = "_")
+units <- x |> filter(split == "validation") |> distinct(VARSTR, VARPSU) |> arrange(VARSTR, VARPSU)
+stopifnot(identical(key(units), sort(unique(key(b)))),
+          identical(names(which(table(units$VARSTR) == 1)), "2053"))
+make_replicates <- function(strata) {
+  B <- params$bootstrap_final
+  mult <- matrix(1, nrow(units), B, dimnames = list(key(units), NULL))
+  for (i in split(seq_len(nrow(units)), strata)) {
+    m <- length(i)
+    if (m > 1) mult[i, ] <- rmultinom(B, m - 1, rep(1, m)) * m / (m - 1)
+    stopifnot(max(abs(colSums(mult[i, , drop = FALSE]) - m)) < 1e-8)
+  }
+  mult
+}
+set.seed(seed + 1L)
+reps <- list(primary = make_replicates(units$VARSTR),
+             pooled = make_replicates(ifelse(units$VARSTR == 2053, 2052, units$VARSTR)))
+check_rep <- function(M) {
+  den <- sapply(levels(b$income), function(g) {
+    i <- b$income == g
+    y <- cbind(cases = b$ED_any, controls = 1 - b$ED_any, need = b$high_need %in% 1)
+    tot <- rowsum(y * (i * b$wt_val), key(b))
+    colSums(crossprod(tot, M[rownames(tot), , drop = FALSE]) <= 0)
+  })
+  tibble(replicates = nrow(den), invalid = sum(rowSums(den) > 0))
+}
+boot_check <- by_group(reps, check_rep)
+stopifnot(all(boot_check$invalid == 0))
+show(boot_check)
+```
+
+## Reproducibility
+
+The diagnostic file holds full estimates, source checks and matrix diagnostics. The analysis lock records exact participant IDs, folds, feature names and paired resampling multipliers. The lock contains no predictions.
+
+```{r freeze-04}
+diagnostics <- list(sizes = sizes, tails = tails, need_support = need_support, missing = missing, missing_income = missing_income,
+  complete = complete, codes = codes, weights = weights_summary, subgroups = subgroup,
+  matrices = checks, drift = drift, timing = timing, flags_by_condition = colSums(flags),
+  selection = selection, rq1 = rq1_support, folds = fold_support, bootstrap = boot_check)
+keys <- c("development_panels", "validation_panel", "min_age", "income_cutoffs",
+          "missing_threshold", "min_events", "cv_folds", "tuning_grid_size", "screening_rate",
+          "screening_sens", "bootstrap_test", "bootstrap_final", "conf_level")
+stopifnot(all(keys %in% names(params)), seed == 20261215L, params$cv_folds == 5,
+          params$bootstrap_final == 500, params$screening_rate == .20,
+          max(missing$pct[missing$sample == "Development"]) < 100 * params$missing_threshold)
+lock <- list(version = "1.0", date = "2026-12-16", seed = seed, params = params[keys],
+  features = f, timing_sets = timing_sets, rq1_terms = rq1, folds = folds,
+  rq1_models = list(M0 = "income", M1 = c("income", "age", "sex", "race_ethnicity",
+                    "marital", "region", "panel_factor"), M2 = rq1),
+  resampling_seed = seed + 1L, fixed_stratum = 2053, sensitivity_pool = c(2052, 2053),
+  imputation = "Training median for continuous variables and mode for discrete variables",
+  algorithms = c("logistic", "elastic_net", "random_forest", "xgboost"),
+  tuning = list(alpha = seq(0, 1, length.out = params$tuning_grid_size),
+                mtry = 2:10, node_size = 5:100, trees = 1000L, eta = c(.01, .30),
+                depth = 2:6, subsample = c(.5, 1), colsample = c(.5, 1),
+                max_rounds = 2000L, patience = 50L),
+  participants = tibble(DUPERSID = d$DUPERSID, DUID = d$DUID, panel = d$PANEL,
+                        split = d$split, rq1_complete = rq1_ok, early_need = early_need),
+  psu = units, multipliers = reps, source_md5 = setNames(unname(tools::md5sum(files)), basename(files)),
+  selection = "Minimum pooled weighted out-of-fold Brier score for Set B",
+  primary = "Change in low-minus-high FNR gap, B minus A",
+  screening = "Weighted inverse empirical CDF, flag scores at or above the cutoff")
+lock_file <- file.path(paths$derived, "analysis_lock_v1.rds")
+if (file.exists(lock_file)) {
+  if (!identical(readRDS(lock_file), lock)) stop("Lock mismatch. Preserve v1 and document any amendment.")
+} else {
+  saveRDS(lock, lock_file)
+}
+saveRDS(diagnostics, file.path(paths$derived, "diagnostics.rds"))
+```
+

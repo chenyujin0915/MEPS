@@ -1,0 +1,660 @@
+---
+title: "Emergency department risk and income"
+subtitle: "Step 8 | Population Health Management | Tables and figures"
+output:
+  html_document:
+    theme: null
+    highlight: null
+    mathjax: null
+---
+
+```{r inherit-08, include=FALSE}
+.meps_chunks <- knitr::knit_code$get()
+knitr::knit_code$restore()
+tryCatch(
+  knitr::knit_child("00_setup.Rmd", quiet = TRUE, envir = environment()),
+  finally = knitr::knit_code$restore(.meps_chunks)
+)
+rm(.meps_chunks)
+knitr::opts_chunk$set(echo = FALSE, error = FALSE, message = FALSE, fig.keep = "none")
+```
+
+Run from the project root after Steps 1 through 7. Keep the original setup file and the frozen RDS files in place. The export uses R 4.1 or later, knitr, officer and flextable. Install rmarkdown and Pandoc to render this inventory as HTML. No models are refitted.
+
+```{r phm-start-08, include=FALSE}
+file8 <- function(name) file.path(paths$derived, paste0(name, ".rds"))
+get8 <- function(name) readRDS(file8(name))
+sap <- get8("analysis_lock_v1")
+lock <- get8("model_lock_v1")
+q1 <- get8("rq1_disparities")
+q2 <- get8("rq2_results")
+q3 <- get8("rq3_analysis")
+dg <- get8("diagnostics")
+ds <- as.data.frame(get8("descriptive")$characteristics)
+flow <- get8("cohort_flow")
+v <- q2$validation
+id <- q3$selected
+alt <- q3$secondary
+algs <- sap$algorithms
+alg <- c(logistic = "Logistic", elastic_net = "Elastic net",
+         random_forest = "Random forest", xgboost = "XGBoost")
+income <- c("Low", "Middle", "High")
+target <- match(.20, q3$rates)
+stopifnot(
+  identical(lock$inputs, unname(tools::md5sum(file8(c("analysis_lock_v1", "meps_clean"))))),
+  q2$checkpoint == unname(tools::md5sum(file8("model_lock_v1"))),
+  q2$checkpoint == q3$checkpoint, id == lock$selected, id == q2$selected, id == "xgboost",
+  identical(as.character(v$DUPERSID), as.character(q3$ids)), !anyDuplicated(v$DUPERSID),
+  all(v$PANEL == 28), all(v$wt_val > 0), all(q3$rates == c(.10, .20, .30)),
+  sum(flow$panels$n) == tail(flow$overall$retained, 1),
+  sum(flow$panels$n[flow$panels$split == "validation"]) == nrow(v),
+  sum(v$ED_any) == sum(flow$panels$ED_any_n[flow$panels$split == "validation"]),
+  q1$conf_level == .95, sap$params$bootstrap_final == 500
+)
+main <- file.path(paths$output, "main")
+supp <- file.path(paths$output, "supplement")
+for (p in c(main, supp)) dir.create(p, showWarnings = FALSE, recursive = TRUE)
+```
+
+```{r phm-word-08, include=FALSE}
+library(officer)
+library(flextable)
+
+rows <- function(x, fun) do.call(rbind, unname(lapply(x, fun)))
+num <- function(x) formatC(x, format = "d", big.mark = ",")
+fmt <- function(x, d = 2) sub("^-", "\u2212", sprintf("%.*f", d, x))
+ci <- function(x, l, u, d = 2) {
+  stopifnot(all(is.na(l) == is.na(u)))
+  ifelse(is.na(l), fmt(x, d), paste0(fmt(x, d), " (", fmt(l, d), ", ", fmt(u, d), ")"))
+}
+estimate <- function(z, scale = 100, d = 2) {
+  if (is.data.frame(z)) z <- as.matrix(z[, c("estimate", "lower", "upper")])
+  z <- scale * z
+  ci(z[, 1], z[, 2], z[, 3], d)
+}
+triplet <- function(x, metric, group, scale = 100, d = 2) {
+  z <- x[x$metric == metric & x$group == group, ]
+  stopifnot(nrow(z) == 3, setequal(z$set, c("A", "B", "Change")))
+  estimate(z[match(c("A", "B", "Change"), z$set), ], scale, d)
+}
+new_doc <- function() {
+  body_set_default_section(read_docx(), prop_section(
+    page_size = page_size(width = 8.5, height = 11),
+    page_margins = page_mar(top = .85, bottom = .8, left = .85, right = .85,
+                            header = .35, footer = .35, gutter = 0)))
+}
+para <- function(doc, s, size = 10, bold = FALSE, before = 4, after = 0) {
+  txt <- fp_text(font.family = "Times New Roman", font.size = size, bold = bold)
+  body_add_fpar(doc, fpar(ftext(s, txt), fp_p = fp_par(padding.top = before,
+    padding.bottom = after, line_spacing = 1.05)))
+}
+add_table <- function(doc, title, x, headers, w, notes, left = 1, size = 10.5,
+                      pad = 4, first = FALSE, groups = integer()) {
+  x <- as.data.frame(x, stringsAsFactors = FALSE)
+  stopifnot(ncol(x) == length(headers), length(w) == ncol(x), !anyNA(x),
+            !any(grepl("\\b(NA|NaN|Inf)\\b", unlist(x))))
+  names(x) <- paste0("v", seq_along(headers))
+  rule <- function(pt) fp_border(color = "black", width = pt)
+  ft <- flextable(x) |>
+    set_header_labels(values = setNames(headers, names(x))) |>
+    border_remove() |>
+    hline_top(border = rule(1.3), part = "header") |>
+    hline_bottom(border = rule(.7), part = "header") |>
+    hline_bottom(border = rule(1.3), part = "body") |>
+    font(fontname = "Times New Roman", part = "all") |>
+    fontsize(size = size, part = "all") |>
+    bold(part = "header") |>
+    align(align = "right", part = "all") |>
+    align(j = left, align = "left", part = "all") |>
+    height(height = .12) |>
+    hrule(rule = "atleast") |>
+    valign(valign = "center", part = "all") |>
+    padding(padding.top = pad, padding.bottom = pad, padding.left = 2,
+            padding.right = 2, part = "all") |>
+    width(j = seq_along(w), width = 6.78 * w / sum(w)) |>
+    set_table_properties(layout = "fixed", align = "center", opts_word = list(split = FALSE))
+  for (i in groups) ft <- bold(merge_at(ft, i = i, j = seq_along(w)), i = i)
+  if (!first) doc <- body_add_break(doc)
+  doc <- para(doc, title, 14, TRUE, 0, 9)
+  doc <- body_add_flextable(doc, ft)
+  for (s in notes) doc <- para(doc, s)
+  doc
+}
+inc_note <- "Year 1 family income was below 200% (low), 200% to below 400% (middle) or at least 400% (high) of the federal poverty level."
+need_note <- "High need indicates fair or poor physical health, an activity limitation or at least three of eight chronic conditions."
+sets <- "Set A includes demographic, socioeconomic, health and access measures. Set B adds five year 1 utilization counts."
+boot <- "Parentheses give pointwise 95% confidence intervals from 500 paired, stratified bootstrap samples of validation primary sampling units. Models and cutoffs were fixed."
+cut_note <- "Each model used its own development cutoff for a 20% screening target. Scores at or above the cutoff were flagged."
+sparse <- "Estimates involving groups with fewer than 100 events are descriptive and shown without intervals."
+perf <- "AUROC, area under the receiver operating characteristic curve. AP, average precision. Lower Brier scores and higher AUROC and AP indicate better prediction."
+```
+
+```{r phm-main-08, include=FALSE}
+profile <- function(g) {
+  a <- ds[ds$sample == "overall" & ds$income_group == g, ]
+  stat <- function(key, levels = "Yes") {
+    z <- a[a$variable == key & a$level %in% levels, ]
+    stopifnot(nrow(z) == length(levels))
+    paste0(num(sum(z$n)), " (", fmt(sum(z$pct), 1), ")")
+  }
+  avg <- function(key) {
+    z <- a[a$variable == key, ]
+    stopifnot(nrow(z) == 1)
+    sprintf("%.1f (%.1f)", z$mean, z$sd)
+  }
+  fair <- c("Fair", "Poor")
+  c("", avg("age"), stat("sex", "Female"),
+    vapply(c("Hispanic", "NH White", "NH Black", "NH Asian", "NH other or multiple"),
+           function(l) stat("race_ethnicity", l), ""),
+    stat("marital", "Married"), stat("education", "No degree"),
+    stat("employment", "Not employed"), "", stat("physical_health", fair),
+    stat("mental_health", fair), stat("activity_limitation"), stat("high_need"),
+    stat("insurance", "Any private"), stat("insurance", "Public only"),
+    stat("insurance", "Uninsured"), stat("usual_care"), "",
+    vapply(setdiff(sap$features$B, sap$features$A), avg, ""), "",
+    stat("ED_any"), stat("ED_multiple"))
+}
+labels1 <- c("Year 1 characteristics", "Age, years", "Female", "Hispanic",
+  "Non-Hispanic White", "Non-Hispanic Black", "Non-Hispanic Asian",
+  "Non-Hispanic other or multiple", "Married", "No degree", "Not employed",
+  "Health and access to care", "Fair or poor physical health", "Fair or poor mental health",
+  "Activity limitation", "High health care need", "Any private insurance",
+  "Public insurance only", "Uninsured", "Usual source of care",
+  "Year 1 health care use", "ED visits", "Office visits", "Hospital outpatient visits",
+  "Inpatient discharges", "Prescription fills", "Year 2 outcomes",
+  "At least one ED visit", "At least two ED visits")
+cols <- c("All", income)
+ages <- ds[ds$sample == "overall" & ds$variable == "age", ]
+ns <- ages$n[match(cols, ages$income_group)]
+stopifnot(ns[1] == sum(ns[-1]), ns[1] == sum(flow$panels$n))
+paper <- add_table(new_doc(), "Table 1. Characteristics of adults by income, MEPS 2021 to 2024",
+  cbind(labels1, vapply(cols, profile, character(length(labels1)))),
+  c("Characteristic", paste0(c("Overall", income), "\nN = ", num(ns))),
+  c(2.35, 1.22, 1.08, 1.08, 1.08), c(
+    "MEPS, Medical Expenditure Panel Survey. ED, emergency department. Counts are unweighted. Percentages in parentheses use survey weights and available responses. Age and utilization are weighted means (standard deviations).",
+    inc_note, need_note), first = TRUE, groups = c(1, 12, 21, 27), size = 10, pad = 2.0)
+
+margins <- function(models, titles) {
+  rows(seq_along(models), function(i) {
+    z <- models[[i]]$estimates
+    ref <- z$group == z$reference
+    stopifnot(sum(ref) == 1)
+    r <- function(k, m) ci(m*z[[k]], m*z[[paste0(k, "_lo")]], m*z[[paste0(k, "_hi")]])
+    rbind(c(titles[i], rep("", 4)), cbind(z$group, paste0(num(z$cases), "/", num(z$n)),
+      r("risk", 100), ifelse(ref, "Reference", r("rd", 100)), ifelse(ref, "Reference", r("rr", 1))))
+  })
+}
+h2 <- c("Group", "Events/N", "Risk, %", "Difference, pp", "Risk ratio")
+w2 <- c(1.16, 1.06, 1.57, 1.56, 1.43)
+m2 <- "M1 adjusts for age, sex, race and ethnicity, marital status, region and panel. M2 adds physical and mental health ratings, activity limitation, eight chronic conditions, insurance and usual source of care."
+marg_note <- "Events count adults with at least one emergency department visit in year 2. Counts are unweighted. Risks use survey-weighted predictive margins. Parentheses give design-based 95% confidence intervals. Differences are in percentage points (pp)."
+paper <- add_table(paper, "Table 2. Year 2 emergency department risk by income",
+  margins(q1$primary, c("M0. Income alone", "M1. Demographic adjustment",
+                        "M2. Additional adjustment for health and access")),
+  h2, w2, c(marg_note, inc_note, m2,
+    paste("All three models use the same", num(sum(q1$primary$M2$estimates$n)),
+          "adults with complete M2 data. Each difference and ratio compares the indicated group with the high-income group.")),
+  groups = c(1,5,9), pad = 6)
+performance <- function(keys, metrics, digits, labels) {
+  rows(seq_along(keys), function(i) {
+    z <- q2$results[[keys[i]]]$estimates
+    values <- vapply(z[c("A", "B", "change")], function(s) {
+      vapply(seq_along(metrics), function(j)
+        estimate(s[metrics[j], , drop = FALSE], 1, digits[j]), "")
+    }, character(length(metrics)))
+    rbind(c(labels[i], "", "", ""), cbind(metrics, values))
+  })
+}
+h3 <- c("Metric", "Set A", "Set B", "Change (B minus A)")
+paper <- add_table(paper, "Table 3. Predictive performance in the temporal validation cohort",
+  performance(algs, c("Brier", "AUROC", "AP"), c(4, 3, 3), alg[algs]),
+  h3, c(.8, 1.95, 1.95, 2.08), c(
+    sprintf("Panel 28 included %s adults, of whom %s had at least one emergency department visit in year 2. Metrics use longitudinal survey weights.", num(nrow(v)), num(sum(v$ED_any))),
+    sets, perf, boot,
+    "XGBoost had the lowest out-of-fold Brier score for set B in development and was selected for the primary screening comparison."),
+  groups = seq(1, 13, 4), pad = 5, size = 10)
+```
+
+```{r phm-support-08, include=FALSE}
+features <- c(age = "Age", sex = "Sex", race_ethnicity = "Race and ethnicity",
+  marital = "Marital status", region = "Region", income = "Income",
+  education = "Education", employment = "Employment", physical_health = "Physical health",
+  mental_health = "Mental health", activity_limitation = "Activity limitation",
+  hypertension = "Hypertension", diabetes = "Diabetes", chd = "Coronary heart disease",
+  stroke = "Stroke", asthma = "Asthma", cancer = "Cancer", arthritis = "Arthritis",
+  high_cholesterol = "High cholesterol", insurance = "Insurance", usual_care = "Usual source of care",
+  ed_y1 = "ED visits", office_y1 = "Office visits", outpatient_y1 = "Hospital outpatient visits",
+  inpatient_y1 = "Inpatient discharges", rx_y1 = "Prescription fills")
+vars <- sap$features$B
+map <- get8("meps_support")$variable_map
+src <- map$source[match(vars, map$variable)]
+miss <- function(s) {
+  z <- dg$missing[dg$missing$sample == s, ]
+  z <- z[match(vars, z$variable), ]
+  paste0(num(z$missing), " (", fmt(z$pct, 2), ")")
+}
+stopifnot(identical(names(features), vars), !anyNA(src))
+appendix <- add_table(new_doc(), "Table S1. Year 1 predictors and missing values before imputation",
+  cbind(features, src, ifelse(vars %in% sap$features$A, "Both", "B only"),
+        miss("Development"), miss("Validation")),
+  c("Predictor", "MEPS field", "Set", "Development\nn (%)", "Validation\nn (%)"),
+  c(2.1, 1.38, .63, 1.37, 1.3), c(
+    sprintf("MEPS, Medical Expenditure Panel Survey. ED, emergency department. Missing counts and percentages use unweighted denominators of %s in development and %s in validation.", num(sum(flow$panels$n[1:2])), num(nrow(v))),
+    "Training data supplied medians for continuous predictors and modes for categorical predictors within each fold. Regressions grouped ED visits and inpatient discharges as 0, 1 or 2 or more and used log(1 + count) for the other three counts. Tree models used raw counts.",
+    "The year 2 ED count (ERTOTY2) defines the primary outcome of at least one visit and the secondary outcome of at least two visits. Neither the outcome nor the high-need indicator entered the prediction models."),
+  left = 1:3, first = TRUE, size = 10, pad = 2.6)
+
+extra <- c(q1$sensitivity, q1$supplement)
+starts <- cumsum(c(1, head(vapply(extra, function(z) nrow(z$estimates) + 1L, 1L), -1)))
+appendix <- add_table(appendix, "Table S2. Additional comparisons of year 2 emergency department risk",
+  margins(extra, c("Income. Full cohort, unadjusted", "Income. M2 without annual diagnoses",
+    "Income. M2 with missing covariates filled", "Education. M2 plus education",
+    "Employment. M2 plus employment", "Insurance. M2")),
+  h2, c(1.5, 1.02, 1.45, 1.47, 1.34), c(marg_note, m2,
+    "The model without annual diagnoses uses the main complete-case sample. The full-cohort M2 model uses pooled medians or modes without outcome information. Each exploratory model uses complete records for its own covariates. GED, General Educational Development."),
+  groups = starts, size = 9.5, pad = 1.6)
+
+tuning <- rows(algs, function(k) {
+  z <- q3$screening[[k]]
+  rows(c("A","B"), function(s) {
+    m <- lock$pairs[[k]]$models[[s]]
+    t <- m$chosen$final
+    setting <- switch(k, logistic = "Main effects",
+      elastic_net = sprintf("Alpha %.5f, lambda %.6f", t$alpha, t$lambda),
+      random_forest = sprintf("mtry %d, node size %d", t$mtry, t$node),
+      xgboost = sprintf("Rate %.5f, depth %d, row %.3f, column %.3f, %d rounds",
+                        t$eta, t$max_depth, t$subsample, t$colsample_bytree, t$rounds))
+    c(alg[k], s, setting, fmt(m$brier, 5), fmt(z$cuts[target,s], 5),
+      fmt(100*z$achieved[target,s]))
+  })
+})
+appendix <- add_table(appendix, "Table S3. Model selection and transfer of screening cutoffs",
+  tuning, c("Algorithm", "Set", "Final settings", "CV Brier", "Cutoff", "Flagged, %"),
+  c(1.08, .38, 2.38, .92, .91, 1.11), c(sets,
+    "CV Brier is the survey-weighted Brier score from pooled out-of-fold predictions in panels 26 and 27. Five outer folds kept households together. The minimum set B score determined the algorithm for the screening analysis.",
+    "Random forests used 1,000 trees. mtry gives the number of candidate variables per split. The row and column fractions for XGBoost apply to each tree. Settings and cutoffs are rounded for display.",
+    "Cutoffs are the weighted 80th percentiles of development out-of-fold predictions. Flagged percentages use panel 28 weights and include ties at each cutoff."), left = 1:3, pad = 7)
+
+variants <- c(repeat_ed = "Two or more ED visits", unweighted = "Unweighted training and tuning",
+  no_income = "Income omitted", panel26 = "Panel 26 development only",
+  timing = "Annual diagnosis indicators omitted")
+keys <- c(algs, names(variants))
+analyses <- c(setNames(list(q3$annual, q3$timing), c(id, "timing")), alt)
+cal <- rows(keys, function(k) {
+  x <- q2$results[[k]]$estimates
+  rbind(c(if (k %in% algs) alg[k] else variants[k], "", "", ""),
+    rows(c("A","B"), function(s) {
+      a <- x[[s]]
+      c(s, estimate(a["CITL", , drop = FALSE], 1, 3),
+        estimate(a["Slope", , drop = FALSE], 1, 3),
+        triplet(analyses[[k]]$rates, "OE", "Overall", 1, 3)[s == c("A","B","Change")])
+    }))
+})
+appendix <- add_table(appendix, "Table S4. Calibration of predicted risks in panel 28",
+  cal, c("Set", "Calibration-in-the-large", "Calibration slope", "Observed/expected"),
+  c(.5, 2.16, 2.06, 2.06), c(
+    "The first four models predict at least one emergency department (ED) visit. The remaining rows show XGBoost refits. All evaluations use longitudinal validation weights.",
+    "Calibration-in-the-large is the intercept with the logit prediction as an offset (ideal 0). The slope comes from a model with a free intercept (ideal 1). Observed/expected divides weighted observed events by the sum of weighted predicted probabilities.", boot),
+  groups = seq(1, nrow(cal), 3), size = 10, pad = 2.25)
+```
+
+```{r phm-equity-08, include=FALSE}
+perf_group <- rows(algs, function(k) {
+  x <- analyses[[k]]$rates
+  rbind(c(alg[k], rep("", 8)), rows(income, function(g) {
+    rows(c("A","B"), function(s) {
+      z <- x[x$group == g & x$set == s, ]
+      a <- setNames(z$estimate, z$metric)
+      stopifnot(abs(a["Sensitivity"] + a["FNR"] - 1) < 1e-8)
+      c(g, s, fmt(100*a[c("FNR","FPR","Flag")]), fmt(a[c("AUROC","AP")], 3),
+        fmt(a["Brier"], 4), fmt(a["OE"], 3))
+    })
+  }))
+})
+counts <- subset(q3$annual$rates, metric == "FNR" & set == "A" & group != "Overall")
+error_note <- "FNR, percentage of cases missed. FPR, percentage of noncases flagged. Flag, percentage of all adults in the group flagged. Sensitivity equals 100% minus FNR."
+appendix <- add_table(appendix, "Table S5. Validation performance by income and algorithm",
+  perf_group, c("Income","Set","FNR, %","FPR, %","Flag, %","AUROC","AP","Brier","O/E"),
+  c(.82,.4,.83,.79,.8,.83,.71,.81,.79), c(
+    paste0("Unweighted events/adults by income were ", paste(paste0(tolower(counts$group), " ",
+      num(counts$cases), "/", num(counts$n)), collapse = ", "), ". Rates and scores use survey weights."),
+    cut_note, error_note, perf, "O/E, weighted observed events divided by weighted expected events."),
+  groups = seq(1, 22, 7), left = 1:2, size = 10, pad = 1.6)
+
+h_gap <- c("Measure", "Set A", "Set B", "Change (B minus A)")
+w_gap <- c(1.52, 1.72, 1.72, 1.82)
+gap_note <- "Gaps subtract the high-income estimate from the low-income estimate. Changes subtract set A from set B. A smaller absolute gap indicates closer rates."
+compare <- c(FNR = "FNR gap", AbsoluteFNR = "Absolute FNR gap", FPR = "FPR gap",
+             Flag = "Flagging gap", FlagRatio = "Flagging ratio")
+gaps <- rows(c(id, "timing", "no_income"), function(k) {
+  title <- if (k == id) "Annual predictors" else variants[k]
+  rbind(c(title, "", "", ""), rows(names(compare), function(m) {
+    c(compare[m], triplet(analyses[[k]]$gaps, m, "Low", if (m == "FlagRatio") 1 else 100))
+  }))
+})
+appendix <- add_table(appendix, "Table S6. Income gaps in XGBoost screening at the 20% target",
+  gaps, h_gap, w_gap, c(
+    "The primary contrast is the change in the signed false negative rate (FNR) gap in the first row. FPR denotes the false positive rate.", gap_note,
+    "Differences use percentage points. The flagging ratio divides the low-income rate by the high-income rate. The change in this ratio is an arithmetic difference.",
+    "The timing analysis removes all eight annual diagnoses. The income analysis removes income from both feature sets and retains the original evaluation groups.",
+    boot), groups = c(1,7,13), pad = 4, size = 9.8)
+
+need_rows <- rows(names(q3$needs), function(k) {
+  a <- q3$needs[[k]]
+  rbind(c(if (k == "annual") "Annual health measures" else "Early health measures", rep("", 4)),
+    rows(c("Overall", income), function(g) {
+      z <- a$rates[a$rates$group == g & a$rates$set == "A", ]
+      c(g, paste0(num(z$cases), "/", num(z$n)), triplet(a$rates, "Flag", g))
+    }),
+    rows(income[1:2], function(g)
+      c(paste(g, "vs high"), "", triplet(a$gaps, "Flag", g))))
+})
+appendix <- add_table(appendix, "Table S7. Screening among adults with high health care needs",
+  need_rows, c("Income", "Events/N", "Set A", "Set B", "Change (pp)"),
+  c(1.1, .87, 1.57, 1.57, 1.67), c(
+    "N includes all panel 28 adults meeting the specified need criteria, regardless of subsequent use. Events count those with a year 2 emergency department visit. Counts are unweighted. Screening rates are survey-weighted percentages. Contrasts and changes (B minus A) use percentage points (pp).",
+    need_note, "The early definition uses physical health and activity limitation alone. The corresponding models exclude annual diagnoses. Adults whose available data did not resolve the definition were excluded from that comparison.",
+    cut_note, boot, sparse), groups = c(1,8), pad = 5, size = 9.7)
+
+subtitles <- c(insurance = "Insurance", race = "Race and ethnicity",
+  bands = "Five MEPS income bands", repeat_ed = "Income for the outcome of two or more ED visits")
+subgroups <- rows(names(subtitles), function(k) {
+  a <- alt[[k]]
+  gs <- setdiff(unique(a$rates$group), "Overall")
+  rbind(c(subtitles[k], rep("", 5)), rows(gs, function(g) {
+    z <- a$rates[a$rates$group == g & a$rates$set == "A" & a$rates$metric == "FNR", ]
+    delta <- if (g %in% a$gaps$group) triplet(a$gaps,"FNR",g)[3] else "Reference"
+    f <- triplet(a$rates, "FNR", g)
+    c(g, paste0(num(z$cases), "/",num(z$n)), sub(" .*", "", f[1:2]), f[3], delta)
+  }))
+})
+appendix <- add_table(appendix, "Table S8. False negative rates in secondary screening comparisons",
+  subgroups, c("Group", "Events/N", "A, %", "B, %", "Rate change, pp", "Gap change, pp"),
+  c(1.45, .91, .57, .57, 1.64, 1.64), c(
+    "ED, emergency department. NH, non-Hispanic. MEPS, Medical Expenditure Panel Survey. Events/N gives unweighted counts. Rates are survey-weighted. All models use XGBoost at the 20% target.",
+    "Rate change is B minus A. Gap change subtracts the reference group's rate change from each group's rate change, in percentage points (pp). The five bands retain the original MEPS categories. The final block uses the three income groups from Table 1 and a refitted model.",
+    boot, sparse), groups = which(subgroups[,1] %in% subtitles), size = 9.6, pad = 4)
+
+appendix <- add_table(appendix, "Table S9. Predictive performance after refitting XGBoost",
+  performance(names(variants), c("Brier","AUROC","AP"), c(4,3,3), variants),
+  h3, c(.8,1.95,1.95,2.08), c(sets,
+    "The first comparison predicts two or more year 2 emergency department (ED) visits. All other comparisons predict at least one. Each specification was tuned in development and evaluated in panel 28 using survey weights, including the unweighted training analysis.",
+    perf, boot), groups = seq(1,17,4), size = 10, pad = 3.8)
+checks <- c(xgboost = "Primary", cap10 = "10% target", cap30 = "30% target",
+  pooled = "Pooled strata", logistic = "Logistic", elastic_net = "Elastic net",
+  random_forest = "Random forest", repeat_ed = "Repeat ED use",
+  unweighted = "Unweighted fit", panel26 = "Panel 26 fit")
+sensitivity <- rows(names(checks), function(k)
+  c(checks[k], triplet(analyses[[k]]$gaps, "FNR", "Low")))
+rates <- q3$screening[[id]]$achieved
+appendix <- add_table(appendix, "Table S10. Sensitivity of the low-minus-high false negative rate gap",
+  sensitivity, c("Analysis", "Set A, pp", "Set B, pp", "Change, pp"), w_gap, c(gap_note,
+    "Values are percentage points (pp). The primary model uses XGBoost with a 20% target. Each row changes one aspect of this comparison. Additional refits appear in Table S6.",
+    sprintf("The 10%% target flagged %.2f%% (A) and %.2f%% (B) of validation adults. The 30%% target flagged %.2f%% (A) and %.2f%% (B).", 100*rates[1,1],100*rates[1,2],100*rates[3,1],100*rates[3,2]),
+    "The main bootstrap fixed the singleton primary sampling unit in stratum 2053. The pooled analysis combined strata 2053 and 2052 for variance estimation.",
+    "Repeat emergency department (ED) use means at least two visits. Each of the middle- and high-income groups had fewer than 100 repeat events. These gaps are descriptive.", boot),
+  size = 9.8, pad = 6)
+```
+
+```{r phm-fig-08, include=FALSE}
+ink <- "#153653"
+teal <- "#006C66"
+rust <- "#A54513"
+grid_col <- "#DCE4EA"
+dpi <- max(800L, params$figure_dpi)
+draw <- function(folder, label, height, expr) {
+  jpeg(file.path(folder, paste0("Figure_", label, ".jpeg")), units = "in",
+       width = 7.5, height = height, res = dpi, quality = 98, bg = "white", pointsize = 10)
+  on.exit(dev.off())
+  par(family = "sans", col = ink, fg = ink, col.axis = ink, col.lab = ink,
+      col.main = ink, bty = "n", las = 1, mgp = c(2, .55, 0), tcl = -.2, mar = rep(0, 4))
+  force(expr)
+  invisible(NULL)
+}
+canvas <- function(top, bottom = 0) {
+  plot.new()
+  plot.window(c(0,100), c(bottom,top), xaxs = "i", yaxs = "i")
+}
+label <- function(x, y, s, side = 0, bold = FALSE, color = ink, size = .95)
+  text(x, y, s, adj = c(side, .5), font = ifelse(bold, 2, 1), col = color, cex = size)
+interval <- function(z, y, convert, color, pch) {
+  segments(convert(z$lower), y, convert(z$upper), y, lwd = 1.7, col = color)
+  points(convert(z$estimate), y, pch = pch, col = color, cex = 1.2)
+}
+by_set <- function(x, metric, s, groups = income) {
+  z <- x[x$metric == metric & x$set == s, ]
+  stopifnot(all(groups %in% z$group))
+  z[match(groups, z$group), ]
+}
+draw(main, "1", 5, {
+  canvas(12, -1.3)
+  rate_x <- function(p) 15 + p * 56
+  for (j in 1:2) {
+    top <- c(11.3, 5.95)[j]
+    y <- top - c(1.35, 2.83, 4.31)
+    m <- c("FNR", "FPR")[j]
+    label(2, top, c("A   False negative rate", "B   False positive rate")[j], bold = TRUE, size = 1.12)
+    label(70, top, "Set A (%)", .5, TRUE, ink, .89)
+    label(81.5, top, "Set B (%)", .5, TRUE, teal, .89)
+    label(93, top, "B − A (pp)", .5, TRUE, ink, .89)
+    segments(2, top - .53, 98, top - .53, col = "#A1B4C2")
+    points(c(63.5,75.1), rep(top,2), pch = c(16,17), col = c(ink,teal), cex = 1.15)
+    label(2, y, income)
+    ticks <- seq(0, .8, .2)
+    segments(rate_x(ticks), top - .6, rate_x(ticks), min(y) - .6, col = grid_col)
+    for (i in 1:2) {
+      z <- by_set(q3$annual$rates, m, c("A","B")[i])
+      color <- c(ink,teal)[i]
+      interval(z, y + c(.21,-.21)[i], rate_x, color, c(16,17)[i])
+      label(c(70,81.5)[i], y, fmt(100*z$estimate), .5, FALSE, color)
+    }
+    delta <- by_set(q3$annual$rates, m, "Change")
+    label(93, y, fmt(100*delta$estimate), .5, TRUE)
+  }
+  label(rate_x(ticks), .56, paste0(100*ticks, "%"), .5, size = .88)
+  segments(2, -.04, 98, -.04, col = "#A1B4C2")
+  label(2, -.7, "Change in the low-minus-high false negative rate gap", bold = TRUE, size = .91)
+  gap <- subset(q3$annual$gaps, group == "Low" & metric == "FNR" & set == "Change")
+  label(98, -.7, sprintf("%s pp (95%% CI %s to %s)", fmt(100*gap$estimate),
+        fmt(100*gap$lower), fmt(100*gap$upper)), 1, TRUE, teal, .91)
+})
+
+draw(main, "2", 4.75, {
+  canvas(13)
+  dx <- function(p) 57 + 130*p
+  ticks <- seq(-.15,.15,.05)
+  for (j in 1:2) {
+    top <- c(12.3, 6.65)[j]
+    y <- top - c(1.35, 2.53, 3.65, 4.77)
+    color <- c(teal,rust)[j]
+    x <- list(q3$annual, q3$needs$annual)[[j]]$rates
+    g <- c("Overall", income)
+    val <- function(s) by_set(x, c("Sensitivity","Flag")[j], s, g)
+    z <- val("Change")
+    label(2, top, c("A   Year 2 ED visit", "B   High year 1 need")[j],
+          bold = TRUE, color = color, size = 1.08)
+    label(26.5, top, "Set A to B", .5, TRUE, size = .9)
+    label(57, top, "Change in flagging rate", .5, TRUE, size = .92)
+    label(98, top, "Change in pp (95% CI)", 1, TRUE, size = .92)
+    segments(2, top - .56, 98, top - .56, col = "#A1B4C2")
+    segments(dx(ticks), top - .68, dx(ticks), min(y) - .5, col = grid_col)
+    segments(57, top - .68, 57, min(y) - .5, col = ink, lty = 2)
+    label(2, y, g, bold = c(TRUE,FALSE,FALSE,FALSE))
+    label(34, y, paste0(fmt(100*val("A")$estimate,1), "% to ", fmt(100*val("B")$estimate,1), "%"),
+          1, size = .9)
+    interval(z, y, dx, color, c(18,16,16,16))
+    label(98, y, estimate(z), 1, size = .9)
+  }
+  label(dx(ticks), .78, fmt(round(ticks*100), 0), .5, size = .88)
+})
+draw(main, "3", 4.15, {
+  canvas(11.8)
+  label(1.5, 11.1, "A   Leading predictors", bold = TRUE, size = 1.07)
+  label(53, 11.1, "B   Prior ED visits by income", bold = TRUE, size = 1.07)
+  segments(1.5, 10.5, 49.3, 10.5, col = "#A1B4C2")
+  segments(53, 10.5, 98.5, 10.5, col = "#A1B4C2")
+  imp <- 100*head(q3$shap$annual$importance, 10)
+  y <- seq(9.8, 1.72, length.out = length(imp))
+  label(1.5, y, features[names(imp)], size = .86)
+  rect(26.7, y - .22, 26.7 + 5.35*imp, y + .22, col = ink, border = NA)
+  label(49.3, y, fmt(imp), 1, size = .87)
+  label(25, .55, "Mean absolute SHAP value (pp)", .5, TRUE, size = .9)
+  pos <- function(value) 3 + .30*value
+  levels_ed <- c("0","1","2+")
+  ticks <- seq(0,20,5)
+  segments(59,pos(ticks),98.5,pos(ticks),col = grid_col)
+  segments(59,pos(0),98.5,pos(0),lty = 2)
+  label(57.5,pos(ticks),ticks,1,size = .87)
+  colors <- c(teal,rust,"#53488B")
+  for (i in 1:3) {
+    e <- q3$ed$annual
+    z <- e[e$Income == income[i], ]
+    points(65 + 13*(match(z$Visits,levels_ed)-1) + 2*(i-2),pos(z$Mean_pp),
+           pch = c(16,17,15)[i],cex = 1.28,col = colors[i])
+    key <- c(58,70,85)[i]
+    points(key,9.92,pch = c(16,17,15)[i],col = colors[i],cex = 1.15)
+    label(key+1.6,9.92,income[i],size = .87)
+  }
+  label(c(65,78,91),1.54,levels_ed,.5)
+  label(76, .55, "Year 1 ED visits", .5, TRUE, size = .9)
+  text(53.6,5.52,"Mean signed SHAP value (pp)",srt = 90,cex = .84)
+})
+```
+
+```{r phm-extrafig-08, include=FALSE}
+draw(supp, "S1", 5.55, {
+  canvas(16)
+  f <- flow$overall
+  stopifnot(all(-diff(f$retained) == f$excluded[-1]))
+  box8 <- function(x, y, w, h, heading, detail, accent = ink) {
+    rect(x-w/2,y-h/2,x+w/2,y+h/2, border = accent, lwd = 1.35)
+    label(x,y+.34,heading,.5,TRUE,accent,1)
+    label(x,y-.36,detail,.5,size = .95)
+  }
+  link <- function(a,b,x,y) arrows(a,b,x,y,length = .07,lwd = 1.1,angle = 28)
+  box8(26, 14.45, 47, 2.1, "MEPS panels 26 to 28", paste(num(f$retained[1]), "person records"))
+  link(26,13.4,26,10.6)
+  link(26,12,54,12)
+  rect(54,9.45,97.5,14.55,border = "#839BAD",lwd = 1.15)
+  label(56,13.96,"Sequential exclusions",bold = TRUE)
+  y <- seq(13.05,10.05,length.out = 5)
+  label(56,y,c("Missing year 1 age","Age under 18","Incomplete five-round follow-up",
+               "Nonpositive weight","Invalid year 2 ED count"),size = .9)
+  label(95.7,y,num(f$excluded[-1]),1,TRUE,size = .9)
+  box8(26,9.55,47,2.1,"Eligible adults",paste(num(tail(f$retained,1)),"in the pooled cohort"),teal)
+  link(26,8.5,26,7.45)
+  box8(26,6.4,47,2.1,"Income analysis",paste(num(sum(q1$primary$M2$estimates$n)),"complete records"))
+  segments(49.5,8.9,75,8.9)
+  link(75,8.9,75,7.45)
+  box8(75,6.4,45,2.1,"Prediction analysis",paste(num(sum(flow$panels$n)),"eligible adults"))
+  segments(75,5.35,75,4.48)
+  segments(26,4.48,75,4.48)
+  for (i in 1:2) {
+    x <- c(26,75)[i]
+    link(x,4.48,x,3.65)
+    a <- flow$panels[flow$panels$split == c("development","validation")[i], ]
+    rect(x-22.5,.6,x+22.5,3.65,border = teal,lwd = 1.35)
+    label(x,2.98,c("Development","Temporal validation")[i],.5,TRUE,teal,1.03)
+    label(x,2.12,c("Panels 26 and 27 (2021 to 2023)","Panel 28 (2023 to 2024)")[i],.5)
+    label(x,1.24,sprintf("%s adults, %s events",num(sum(a$n)),num(sum(a$ED_any_n))),.5,TRUE)
+  }
+})
+scores <- q2$results[[id]]$scores
+curves <- function(s) {
+  p <- scores[, s]
+  y <- v$ED_any
+  w <- v$wt_val
+  stopifnot(all(is.finite(p)), all(p >= 0 & p <= 1), length(y) == length(p))
+  o <- order(p, decreasing = TRUE)
+  last <- !duplicated(p[o], fromLast = TRUE)
+  cum <- function(z) c(0,cumsum(z[o])[last]/sum(z))
+  tpr <- cum(w*y)
+  fpr <- cum(w*(1-y))
+  auc <- sum(diff(fpr)*(head(tpr,-1)+tail(tpr,-1)))/2
+  stopifnot(abs(auc - q2$results[[id]]$estimates[[s]]["AUROC","estimate"]) < 1e-8)
+  o <- rev(o)
+  cw <- cumsum(w[o])/sum(w)
+  cuts <- unique(vapply((1:9)/10, function(a) p[o[which(cw >= a)[1]]], 0))
+  bins <- cut(p, c(-Inf,cuts,Inf))
+  avg <- function(x) as.numeric(tapply(w*x,bins,sum)/tapply(w,bins,sum))
+  list(x = fpr, y = tpr, auc = auc, predicted = avg(p), observed = avg(y))
+}
+curve_data <- lapply(c("A","B"),curves)
+draw(supp, "S2", 3.85, {
+  par(mfrow = c(1,2), mar = c(4.2,4.25,2.65,1), xaxs = "i", yaxs = "i")
+  for (i in 1:2) {
+    limit <- if (i == 1) 1 else ceiling(10*max(unlist(lapply(curve_data,
+      function(z) c(z$predicted,z$observed)))))/10
+    ticks <- seq(0,limit,if (i == 1) .2 else .1)
+    plot(0, type = "n", axes = FALSE, xlim = c(0,limit), ylim = c(0,limit),
+         xlab = c("False positive rate","Mean predicted risk")[i], ylab = "")
+    abline(h = ticks, v = ticks, col = grid_col)
+    abline(a = 0,b = 1,lty = 3,lwd = 1.4,col = "#6A7F8E")
+    axis(1,ticks,cex.axis = .87)
+    axis(2,ticks,cex.axis = .87)
+    mtext(c("True positive rate","Observed event rate")[i],2,line = 2.65,las = 0)
+    title(c("A   Discrimination","B   Calibration")[i],adj = 0,cex.main = 1.07)
+    for (j in 1:2) {
+      a <- curve_data[[j]]
+      col8 <- c(ink,teal)[j]
+      if (i == 1) lines(a$x,a$y,lty = j,col = col8,lwd = 1.65)
+      else lines(a$predicted,a$observed,type = "o",pch = c(1,17)[j],lty = j,col = col8,lwd = 1.25)
+    }
+    if (i == 1) legend("bottomright",sprintf("Set %s   AUROC %.3f",c("A","B"),
+      vapply(curve_data, function(z) z$auc, 0)),col = c(ink,teal),lty = 1:2,lwd = 1.7,bty = "n",cex = .88)
+    else legend("topleft",c("Set A","Set B"),col = c(ink,teal),lty = 1:2,pch = c(1,17),bty = "n",cex = .88)
+  }
+})
+```
+
+```{r phm-legends-08, include=FALSE}
+legend_page <- function(doc, title, captions, folder, filename) {
+  doc <- para(body_add_break(doc), title, 15, TRUE, 0, 6)
+  for (heading in names(captions)) {
+    doc <- para(doc, heading, 12, TRUE, 12, 4)
+    for (s in captions[[heading]]) doc <- para(doc, s, 11, before = 4)
+  }
+  print(doc, target = file.path(folder, filename))
+}
+high <- subset(q3$needs$annual$rates, group == "Overall" & set == "A")
+main_caps <- list(
+  "Figure 1. Screening errors by income in the temporal validation cohort" = c(
+    paste("Panel A shows the proportion of adults with a year 2 emergency department (ED) visit who were missed. Panel B shows the proportion without a visit who were flagged.", sets, cut_note),
+    paste("Circles denote set A and triangles denote set B. Lines show 95% confidence intervals (CIs) from 500 paired survey bootstrap samples. Changes are set B minus set A in percentage points (pp). The primary contrast subtracts the high-income false negative rate from the low-income rate within each set and compares these gaps.", inc_note)),
+  "Figure 2. Changes in screening by subsequent ED use and baseline health care need" = c(
+    sprintf("Panel A shows sensitivity among %s adults with a year 2 ED visit. Panel B shows the percentage flagged among %s adults with high baseline need, including %s who also had a year 2 ED visit. %s", num(sum(v$ED_any)), num(high$n), num(high$cases), need_note),
+    "Percentages compare XGBoost without and with prior utilization at the same 20% development target. Diamonds denote overall estimates and circles denote income groups. Lines show paired 95% CIs for changes in percentage points (pp). Changes use unrounded estimates."),
+  "Figure 3. Contributions of year 1 predictors to predicted ED risk" = c(
+    "Panel A ranks the ten largest survey-weighted mean absolute Shapley additive explanations (SHAP) for set B XGBoost. Panel B shows the mean signed contribution of prior ED visits within each income and visit group. The model used the original count.",
+    sprintf("Values are percentage points of predicted probability. We used %d random feature orderings per validation adult with development records as the background and combined encoded columns by predictor. Contributions describe model predictions and do not estimate causal effects.", q3$shap$annual$simulations))
+)
+legend_page(paper, "Figure legends", main_caps, main, "Main_tables_and_legends.docx")
+
+sel <- q3$selection
+selection_text <- sprintf("%s (n = %s), %.1f years, %.1f%% low income and %.1f%% high need.",
+                          sel$status, num(sel$n), sel$age, sel$low_pct, sel$need_pct)
+supp_caps <- list(
+  "Figure S1. Cohort selection and allocation of MEPS panels" = c(
+    "The Medical Expenditure Panel Survey (MEPS) contributed one record per adult. Exclusions apply in the order shown. Events count adults with one or more emergency department (ED) visits in year 2. The income and prediction analyses draw from the same eligible cohort.",
+    sprintf("The income models used a common sample after excluding %s adults missing an adjustment variable. Development and validation used separate panels. Predictor imputation used development data.", num(sum(flow$panels$n)-sum(q1$primary$M2$estimates$n))),
+    "The separate selection analysis included adults in scope at the end of year 1 with positive longitudinal weights. Counts are unweighted. Mean age and percentages are survey-weighted. The three groups below refer to this baseline population.",
+    selection_text),
+  "Figure S2. Discrimination and calibration of the two XGBoost models" = c(
+    paste("Panel A shows survey-weighted receiver operating characteristic curves in panel 28. AUROC denotes the area under the curve. The dotted diagonal represents chance discrimination.", sets),
+    "Panel B compares survey-weighted mean predicted probabilities with observed year 2 ED event rates. Each model defines its own weighted tenths of predicted risk, keeping tied scores together. The diagonal represents perfect calibration. Predictions were evaluated without recalibration.")
+)
+legend_page(appendix, "Supplementary figure legends", supp_caps, supp,
+            "Supplementary_tables_and_legends.docx")
+```
+
+## Exported files
+
+```{r phm-inventory-08}
+files <- c(file.path(main, c("Main_tables_and_legends.docx", paste0("Figure_", 1:3, ".jpeg"))),
+           file.path(supp, c("Supplementary_tables_and_legends.docx", paste0("Figure_S", 1:2, ".jpeg"))))
+stopifnot(all(file.exists(files)), all(file.size(files) > 0))
+knitr::kable(data.frame(File = files, Contents = c("Tables 1 to 3 and legends", "Screening errors",
+  "Screening by health need and ED use", "Feature contributions",
+  "Tables S1 to S10 and legends", "Cohort selection", "Discrimination and calibration")))
+```
+
